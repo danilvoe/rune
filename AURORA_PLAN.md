@@ -34,8 +34,9 @@
   закрыты `Permissions=Internet;UserDirs`, XDG-пути песочницы и встроенный
   `opencode-cli` 2.6.3 (локальный сервер, `/api/plugin` 200, данные
   сохраняются); открыты F6 (armv7hl/aarch64 desktop, реальные триггеры
-  NeedsGpu, Windows-тест, устройство), F7 (гигиена), prompt-текст
-  draft-композера opencode (существующая проблема UI).
+  NeedsGpu, Windows-тест, устройство), F7 (гигиена); prompt-текст
+  композера opencode исправлен в UI opencode (`session-view` `editor_frame`,
+  `.grow(0.0)` → только `grow(1.0)` при `held`; форк Rune не менялся).
 - Назначение форка: платформенные/политические отличия Rune для ОС Аврора
   (оконный слой, CPU-политика деградации, при необходимости IME/платформа),
   чтобы **не менять основной код opencode** и сохранять чистоту merge
@@ -351,12 +352,14 @@
         при уходе фокуса/открытии меню; `audb text "abc"` визуально вставляет
         текст в поиске проектов, Backspace приходит как `KeyboardInput` и
         удаляет символ; в draft-композере модель обновляется, но сам текст
-        prompt-поля не отрисовывается — существующая проблема UI opencode,
-        не Maliit. В opencode-слое обновлён пин форка на `baca8d1e…`.
+        prompt-поля не отрисовывался — причина оказалась в UI opencode
+        (`.grow(0.0)` сжимал scroll-viewport `editor`), исправлено
+        отдельно 2026-12-19 в `session-view/composer/view.rs` (не Maliit и не
+        форк Rune). В opencode-слое обновлён пин форка на `baca8d1e…`.
       - Остаётся: проверка на TrustPhone T1 (5.2.2)/MVK-T2101 (5.1.6,
         armv7hl) и других песочницах; preedit/замена диапазонов Maliit,
         `imInitiatedHide`/`activationLostEvent` на реальном устройстве;
-        prompt-текст draft-композера opencode (отдельная задача UI).
+        prompt-текст композера opencode исправлен в UI (Emulator x86_64).
 - [ ] **F6. Другие платформы:** `armv7hl` (MVK-T2101, Aurora 5.1.6) проверен
       для MVP на уровне Device: cross `opencode/aurora/Dockerfile.armv7hl`
       (Ubuntu 22.04/GCC 12, glibc 2.35 ≤ 2.38), RSS ≈ 30 МБ, окно/ввод
@@ -438,4 +441,4 @@
 | 2026-12-19 | F4: на эмуляторе 5.2.0.180 `wl_output` 720×1600 scale 1, `set_toplevel` без configure, `set_fullscreen`/`set_maximized` → configure 720×1600; `STATUSBAR_VISIBLE=false` (`[0,0,0,1,0,0]`) скрывает статусбар, `set_content_orientation_mask(1)` принимается; в форке Aurora+wl_shell окно получает размер монитора, 2× UI через `text_scale` (2.0, без portal/GSettings), portrait+`STATUSBAR_VISIBLE=false` перед первым commit. | сделано (Compiled + Tested host, коммит `79bcdb16`; проверено на эмуляторе x86_64); устройство/5.1.6 не проверялось |
 | 2026-12-19 | F4-ограничения: на layout 360 pt в live-диалоге opencode «Сервер OpenCode не найден» текст третьей кнопки выходит за край (UI opencode); copy/paste в UI не проверен; второй/дочерние окна на wl_shell тоже открываются во весь экран; если `wl_output.scale>=2`, 2× text scale и scale окна перемножатся. | зафиксировано; устройство и UI opencode — отдельно |
 | 2026-12-19 | M1+ emulator x86_64 (без изменений форка Rune): `Permissions=Internet;UserDirs`, локальный детект Авроры в opencode `dirs.rs` с XDG-корнями в whitelisted `~/.local/share|.config|.cache/ru.lifeteo/opencode` (+ state) и пробросом sidecar, `opencode-cli` 2.6.3 в `/usr/libexec/ru.lifeteo.opencode/` + версия в `/usr/share/...`; на эмуляторе `/api/plugin` 200, проект в `~/Documents` создаётся, данные переживают перезапуск; `cargo check` с апстрим-пином — OK, `guardrails` 14/14. | сделано (Emulator x86_64 + host); устройство не проверялось; Bun CLI только x86_64 |
-| 2026-12-19 | F5: Maliit IME через peer-D-Bus (`org.maliit.server` → `/com/meego/inputmethod/inputcontext`), `rune-dbus::Connection::connect_peer_address`, `rune-window` мост с явной машиной состояний и pollable wake-каналами; на эмуляторе клавиатура/ввод/Backspace/скрытие по фокусу работают, `audb text "abc"` в поиске проектов отображается; пин opencode обновлён на `baca8d1e…`. | сделано (Compiled + Tested host; Emulator x86_64; коммит `baca8d1e` в ветке `aurora`, запушен); устройство/5.1.6 не проверялось; prompt draft-композера opencode не отрисовывается (UI, не Maliit) |
+| 2026-12-19 | F5: Maliit IME через peer-D-Bus (`org.maliit.server` → `/com/meego/inputmethod/inputcontext`), `rune-dbus::Connection::connect_peer_address`, `rune-window` мост с явной машиной состояний и pollable wake-каналами; на эмуляторе клавиатура/ввод/Backspace/скрытие по фокусу работают, `audb text "abc"` в поиске проектов отображается; пин opencode обновлён на `baca8d1e…`. | сделано (Compiled + Tested host; Emulator x86_64; коммит `baca8d1e` в ветке `aurora`, запушен); устройство/5.1.6 не проверялось; prompt draft-композера opencode не отрисовывался — исправлено 2026-12-19 в UI opencode (`session-view` `editor_frame`, не форк Rune) |
