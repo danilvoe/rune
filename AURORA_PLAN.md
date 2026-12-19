@@ -15,8 +15,11 @@
   `opencode/` (вне git-репозитория `opencode`).
 - База: `e0f37acc7267c784780ba8839719d49ec5fa2c67` (совпадает с пином
   `anomalyco/rune` в `opencode/packages/desktop/Cargo.toml`).
-- Рабочая ветка форка: `aurora/mvp`. Правки **не закоммичены** (спайк);
-  коммит/пуш — только по явной просьбе оператора.
+- Рабочая ветка форка: `aurora/mvp`. Правки закоммичены локально
+  2026-12-19: `98b49f21` (wl_shell), `61754083` (F2/F3), `62276728`
+  (AURORA_PLAN); отдельный docs-коммит с замечаниями ревью — в этой же
+  ветке. Пуш не выполнялся: `origin` указывает на `anomalyco/rune`, для
+  публикации нужен отдельный форк и замена path/config-патча на `rev` (F1).
 - Назначение форка: платформенные/политические отличия Rune для ОС Аврора
   (оконный слой, CPU-политика деградации, при необходимости IME/платформа),
   чтобы **не менять основной код opencode** и сохранять чистоту merge
@@ -107,7 +110,7 @@
   pages/sheets и egg), `ElementShader` (плагины `ui.shader`), `SlugText`
   (Slug-сглаживание), `NativeSurface` (browser-pane уже на CPU-пикселях в
   software-tier); `LayerMask`/`LinearBlend` не используются.
-- **F2 (сделано, Compiled + Tested host; не закоммичено):**
+- **F2 (сделано, Compiled + Tested host; закоммичено локально `61754083`):**
   `crates/rune-host/src/window/cpu_first.rs`: в `needs_gpu_policy`, ветка
   `Waiting | Building`, для `CpuFirst::Only` все `degradable` причины кроме
   `NativeSurface` (`Effect`, `ElementShader`, `LayerMask`, `LinearBlend`,
@@ -116,7 +119,7 @@
   (`SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`) эскалируют;
   `Auto`/`Gpu`/`Off`/`SoftwareDeferred`/`Failed`/`HandingOver` не менялись.
   Реальные триггеры в UI на эмуляторе не воспроизводились.
-- **F3 (сделано, Compiled + Tested host; не закоммичено):** выбран
+- **F3 (сделано, Compiled + Tested host; закоммичено локально `61754083`):** выбран
   runtime-детект по `/etc/os-release`: `aurora_os_release()` (чистый парсер
   `ID=auroraos`, кавычки/пробелы, комментарии игнорируются),
   `running_on_aurora()` (`OnceLock` + чтение `/etc/os-release`, только
@@ -181,13 +184,14 @@
 
 ## 3. Задачи (backlog)
 
-- [ ] **F1. Закрепить форк.** По команде оператора: закоммитить изменения в
-      форке (ветка `aurora/mvp` или отдельный публичный форк), получить
+- [~] **F1. Закрепить форк (частично).** Локальные коммиты в `aurora/mvp`
+      сделаны 2026-12-19 (`98b49f21`, `61754083`); остаётся: опубликовать
+      отдельный публичный форк (не пушить в `anomalyco/rune`), получить
       `rev`/URL; в `../opencode/aurora/Cargo.toml` заменить локальный path
-      `../../rune-aurora/crates/rune` на git-пин форка; для будущей сборки
-      `opencode-desktop` — `[patch]`/пин только для аврорской сборки; не
-      менять пины `packages/desktop` вне аврорской конфигурации; обновить
-      `AURORA_FORK.md`.
+      `../../rune-aurora/crates/rune` на git-пин форка; в
+      `packaging/aurora/build.sh` заменить config-патч на git-пин форка
+      (только для аврорской сборки, не меняя пины `packages/desktop`);
+      обновить `AURORA_FORK.md`.
 - [ ] **F2. Политика CPU-деградации эффектов — сделано 2026-12-19.**
       Сначала на полной сборке `opencode-desktop` на эмуляторе включить
       `RUNE_GPU_LOG=1`/смотреть марки `cpu_first.needs_gpu` и собрать
@@ -227,10 +231,10 @@
       `Auto`/`Gpu`/`Off`/`SoftwareDeferred`/`Failed`/`HandingOver` не
       менялись. Проверено unit-тестами (`window::cpu_first::tests` — 27
       passed) и на эмуляторе после F3; реальные триггеры
-      `Effect`/`ElementShader`/`SlugText` в UI не воспроизводились. Файлы не
-      закоммичены.
+      `Effect`/`ElementShader`/`SlugText` в UI не воспроизводились.
+      Зафиксировано локальным коммитом `61754083` (F1 — публикация/пин открыты).
 - [x] **F3. Включение CPU-only на Авроре без правок opencode — сделано
-      2026-12-19 (Compiled + Tested host; не закоммичено).** Выбран
+      2026-12-19 (Compiled + Tested host; закоммичено локально `61754083`).** Выбран
       runtime-детект по `/etc/os-release` в форке: `aurora_os_release()` —
       чистый парсер `/etc/os-release` (`ID=auroraos`, кавычки/пробелы,
       комментарии игнорируются); `running_on_aurora()` — `OnceLock` + чтение
@@ -283,6 +287,11 @@
       `scripts/file-size.sh`/`scripts/folder-shape.sh` при необходимости,
       `git diff` без личных путей/секретов.
 
+### Замечания ревью 2026-12-19 (зафиксированы)
+
+- Исправлено: prewarm GPU на Авроре (`warm.rs` → `resolve_effective`, на эмуляторе исчезло `rune: no GPU...`); `warn_missing_cpu_boot` учитывает Aurora-дефолт; `dispatch_env_tests` не зависит от ОС хоста; относительный `AURORA_DESKTOP_TARGET_DIR` нормализован.
+- Открыто: Windows-only `win32/handover_tests.rs` обновлён, но не компилировался/не запускался; `cpu_first_tests.rs` — 997/1000 строк (новые тесты выносить в отдельный файл); стилистическая заметка к `trim_matches` (clippy новых замечаний не дал); реальные триггеры `Effect`/`ElementShader`/`SlugText` в UI не воспроизводились; `Permissions=` для `.desktop` не сверен (MCP `aurora-docs` истёк) — блокер opencode-части, не форка.
+
 ## 4. Полезные команды и факты окружения
 
 - Генерация Wayland-протоколов (XML-корни):
@@ -334,8 +343,8 @@
 | 2026-12-18 | MVP (wl_shell + CPU) проверен на реальном устройстве MVK-T2101 (Aurora 5.1.6.110, armv7hl): окно, ввод (touchscreen), без Vulkan/EGL, RSS ≈ 30 МБ. | проверено (Device) |
 | 2026-12-18 | Штатный образ cross 0.2.5 (Ubuntu 16.04, glibc 2.23) не линкует Rune (`gettid`/`memfd_create`); нужен образ Ubuntu 22.04/GCC 12 (glibc 2.35). | записано в `opencode/aurora/Dockerfile.armv7hl` |
 | 2026-12-18 | MCP `aurora-docs` в сессии недоступен («Сессия не найдена или истекла»); новые решения по документации Авроры не принимались. | блокер на проверку/повтор |
-| 2026-12-19 | F2: в `needs_gpu_policy` для `CpuFirst::Only` все `degradable` причины кроме `NativeSurface` (`Effect`, `ElementShader`, `LayerMask`, `LinearBlend`, косметика) → `PaintDegraded + StayOnCpu` на первом кадре и mid-session при `Automatic`/`Pinned`; `NativeSurface` и `SlugText`/`OutlineGlyph`/`UnknownKind`/`Target` эскалируют; `Auto`/`Gpu`/`Off`/`SoftwareDeferred`/`Failed`/`HandingOver` не менялись. | сделано (Compiled + Tested host; не закоммичено); реальные триггеры в UI не воспроизводились |
-| 2026-12-19 | F3: выбран runtime-детект Авроры по `/etc/os-release` (`ID=auroraos`, `OnceLock`, только `cfg(target_os = "linux")`); при незаданном `RUNE_CPU_FIRST` и `CpuFirst::Auto` → `Only`, обычный Linux/заданный env без изменений. | сделано (Compiled + Tested host; не закоммичено); проверено на эмуляторе x86_64 |
+| 2026-12-19 | F2: в `needs_gpu_policy` для `CpuFirst::Only` все `degradable` причины кроме `NativeSurface` (`Effect`, `ElementShader`, `LayerMask`, `LinearBlend`, косметика) → `PaintDegraded + StayOnCpu` на первом кадре и mid-session при `Automatic`/`Pinned`; `NativeSurface` и `SlugText`/`OutlineGlyph`/`UnknownKind`/`Target` эскалируют; `Auto`/`Gpu`/`Off`/`SoftwareDeferred`/`Failed`/`HandingOver` не менялись. | сделано (Compiled + Tested host; закоммичено локально `61754083`); реальные триггеры в UI не воспроизводились |
+| 2026-12-19 | F3: выбран runtime-детект Авроры по `/etc/os-release` (`ID=auroraos`, `OnceLock`, только `cfg(target_os = "linux")`); при незаданном `RUNE_CPU_FIRST` и `CpuFirst::Auto` → `Only`, обычный Linux/заданный env без изменений. | сделано (Compiled + Tested host; закоммичено локально `61754083`); проверено на эмуляторе x86_64 |
 | 2026-12-19 | Prewarm: `crates/rune-host/src/render/warm.rs` `start_for` использует `resolve_effective`, чтобы на Авроре `Auto`+пустой env не запускал спекулятивный GPU-prewarm (до фикса `rune: no GPU...` без env, после — пропало); `feature_warn.rs` учитывает Aurora-дефолт. | сделано; проверено на эмуляторе x86_64 |
 | 2026-12-19 | Windows-only `crates/rune/src/window/win32/handover_tests.rs` обновлён под F2. | не компилировался/не запускался (только rustfmt-парсинг) — открыто |
 | 2026-12-19 | NeedsGpu-скан 367 сцен на эмуляторе до F2/F3: 0 `needs the GPU`/`panic`/`no GPU`, 0 марок `cpu_first.needs_gpu`/`degraded_paint`; базовый UI на CPU идёт без блокеров. | выполнено (Emulator x86_64) |
