@@ -1,0 +1,343 @@
+# AURORA_PLAN (fork) — план и контекст форка Rune для ОС Аврора
+
+Файл ведётся для передачи контекста и задач между сессиями. Перед работой
+прочитай:
+
+1. `../AGENTS.md` (корень проекта порта OpenCode на Аврору);
+2. `../opencode/AGENTS.md` и `../opencode/packages/desktop/AGENTS.md`;
+3. `AGENTS.md` этого форка (правила Rune);
+4. `../opencode/AURORA_PLAN.md`, `AURORA_HISTORY.md`, `AURORA_FORK.md`,
+   `docs/aurora-mvp.md`.
+
+## 1. Что это за репозиторий и текущее состояние
+
+- Каталог: `rune-aurora/` — локальный форк `anomalyco/rune` рядом с
+  `opencode/` (вне git-репозитория `opencode`).
+- База: `e0f37acc7267c784780ba8839719d49ec5fa2c67` (совпадает с пином
+  `anomalyco/rune` в `opencode/packages/desktop/Cargo.toml`).
+- Рабочая ветка форка: `aurora/mvp`. Правки **не закоммичены** (спайк);
+  коммит/пуш — только по явной просьбе оператора.
+- Назначение форка: платформенные/политические отличия Rune для ОС Аврора
+  (оконный слой, CPU-политика деградации, при необходимости IME/платформа),
+  чтобы **не менять основной код opencode** и сохранять чистоту merge
+  `dev` → `avrora`. Все отличия фиксируются в
+  `../opencode/AURORA_FORK.md`.
+- Кто использует: MVP-крейт `../opencode/aurora` (path-зависимость
+  `../../rune-aurora/crates/rune`, фичи `cpu-boot`, `text-full`,
+  `embedded-sans`); реальный `opencode-desktop` через config-патч
+  `[patch."https://github.com/anomalyco/rune"]` в
+  `../opencode/packaging/aurora/build.sh` (x86_64, без правки манифестов
+  `packages/desktop`). Упаковка и запуск на эмуляторе —
+  `../opencode/packaging/aurora/README.md`.
+
+### Уже сделано (2026-12-18)
+
+- Аддитивный Wayland fallback `wl_shell` + `qt_surface_extension` для
+  композиторов без `xdg_wm_base` (Lipstick/QtWayland на Авроре):
+  - `tools/gen-wayland-protocols.mjs`: `wl_shell*` больше не в `SKIP_CORE`
+    (бакет `shell`), добавлены бакет `qt` и `surface-extension.xml`;
+  - сгенерированы `crates/rune-wayland/src/proto/{shell.rs,qt.rs,mod.rs}`
+    (31 протокол / 97 интерфейсов: 8 core/40, 23 extended/57);
+  - `rune-wayland/src/lib.rs` (реэкспорты `wl_shell*` в `protocol`, модуль
+    `qt::surface_extension::client`), `tests.rs` (счётчики 97/40);
+  - `rune-window`: опциональный bind `wl_shell`/`qt_surface_extension`
+    (`unix/wayland/state.rs`); `create_window` выбирает xdg при наличии
+    `xdg_wm_base`, иначе `wl_shell_surface` (`set_title`, `set_class`,
+    `set_fullscreen`/`set_maximized`/`set_toplevel`, до `commit`,
+    `initial_configure_done = true`), создаёт `qt_extended_surface` только
+    для wl_shell;
+  - `dispatch.rs`: `Ping`→`pong`, `Configure`→размер/`Resized`, Qt
+    `Close`→`CloseRequested`, `OnscreenVisibility`→`Focused` (0/3 — не
+    фокус, 1/2/4/5 — фокус);
+  - `window/state.rs`, `window/mod.rs`: `xdg_surface`/`xdg_toplevel` стали
+    `Option`; wl_shell-ветки методов (title, maximized/fullscreen,
+    drag_move/drag_resize, decorations=false, minimize/window-menu no-op,
+    `set_wayland_parent`→false, `wayland_wm_state`→None), уничтожение
+    прокси через `destroy_object`;
+  - `platform/wayland.rs`, `frame_callback_tests.rs` — только под
+    `Option`-поля, ожидания xdg-тестов не менялись;
+  - `changelog/unreleased/2026-12-18-wl-shell-fallback.md`.
+- Проверки (Compiled + Tested, host):
+  - `cargo check -p rune-wayland` — OK;
+  - `cargo check -p rune-window --features wayland,wayland-dlopen` — OK;
+  - `cargo check --tests -p rune-window --features wayland,wayland-dlopen` — OK;
+  - `cargo test -p rune-wayland` — 16 passed (и 16 с `wayland-core`);
+  - `cargo test -p rune-window --lib --features wayland,wayland-dlopen` —
+    112 passed.
+- Проверено на эмуляторе AuroraOS-5.2.0.180 (x86_64): MVP-окно открылось,
+  `Taps: 0→2`, логи `RUNE_AURORA_MVP_TAP`, запуск с иконки; процесс без
+  Vulkan/EGL (`VmRSS` ≈ 39 МБ). Подробности —
+  `../opencode/AURORA_HISTORY.md`, `../opencode/docs/aurora-mvp.md`.
+- Проверено на реальном устройстве MVK-T2101 (Aurora 5.1.6.110, armv7hl,
+  ядро aarch64, glibc 2.38): MVP собран cross-ом (`opencode/aurora/Cross.toml`
+  + `Dockerfile.armv7hl`, Ubuntu 22.04 + GCC 12, glibc 2.35), подписан
+  developer-сертификатом, установлен через APM; окно открывается через
+  RuntimeManager (firejail) и прямым запуском, три касания через
+  `/dev/input/event3` дают `RUNE_AURORA_MVP_TAP 1/2/3`, `VmRSS` ≈ 30 МБ,
+  Vulkan/EGL/GLES не загружаются. MCP `aurora-docs` в этой сессии был
+  недоступен (`Сессия не найдена или истекла`); факты — с устройства/SSH.
+
+### Уже сделано (2026-12-19)
+
+- **Собран и запущен реальный `opencode-desktop` (x86_64) на эмуляторе
+  AuroraOS-5.2.0.180** (уровень Emulator; устройство не проверялось):
+  `../opencode/packaging/aurora/build.sh` для x86_64 собирает
+  `packages/desktop` (`release-quick`, тулчейн 1.99.1), подключая этот форк
+  config-патчем Cargo в `.aurora-build/` (19 прямых git-зависимостей Rune +
+  `lockfile-path` на копию `Cargo.lock`). Бинарник 286 018 848 байт (x86_64
+  ELF PIE, `GLIBC max 2.35`, `NEEDED` только `libgcc_s`/`libm`/`libc`/
+  `ld-linux`, `main` экспортирован), RPM 100 142 122 байт, sha256
+  `6245efab4ff644549fc2e0ef83d2057a94d556c098e2cfdbfc4d6cc6147a6ba8`,
+  подписан test regular, `rpm-validator -p regular` OK (warning пустой
+  rpath). Установка `installed: true, verified: true`; запуск через
+  `audb app launch` и с иконки Home открывает окно без `RUNE_CPU_FIRST`; в
+  картах только `libwayland-client.so.0.23.1`, `libxkbcommon.so.0.0.0` и
+  системные библиотеки (нет `libvulkan`/`libEGL`/`libGLES`), `VmRSS` ≈
+  142 696 кБ, `VmSize` ≈ 1 572 216 кБ, 16 потоков; в journal нет
+  `rune: no GPU`/`needs the GPU`. Live-режим без CLI показывает «Сервер
+  OpenCode не найден»; sidecar пишет `GET /api/plugin ... Operation not
+  supported (os error 95)`.
+- **NeedsGpu-скан (до F2/F3):** 367 сцен из `--list-scenes` прогнаны на
+  эмуляторе с `RUNE_CPU_FIRST=only RUNE_GPU_LOG=1 --renderer cpu --fixture ...
+  --launch-trace` (2 воркера; 197 имён без `/` + 144 стори с `/` с
+  санитизированными именами; 367 логов, 221 trace-JSON): 0 `needs the GPU`,
+  0 `panic`, 0 `no GPU`; 0 марок
+  `cpu_first.needs_gpu`/`cpu_first.degraded_paint`, notes пусты. Статически
+  потенциальные триггеры (в сценах не проявились): `Effect` (Office
+  pages/sheets и egg), `ElementShader` (плагины `ui.shader`), `SlugText`
+  (Slug-сглаживание), `NativeSurface` (browser-pane уже на CPU-пикселях в
+  software-tier); `LayerMask`/`LinearBlend` не используются.
+- **F2 (сделано, Compiled + Tested host; не закоммичено):**
+  `crates/rune-host/src/window/cpu_first.rs`: в `needs_gpu_policy`, ветка
+  `Waiting | Building`, для `CpuFirst::Only` все `degradable` причины кроме
+  `NativeSurface` (`Effect`, `ElementShader`, `LayerMask`, `LinearBlend`,
+  косметика) → `PaintDegraded + StayOnCpu` на первом кадре и mid-session при
+  `Policy::Automatic` и `Pinned`; `NativeSurface` и недеградируемые
+  (`SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`) эскалируют;
+  `Auto`/`Gpu`/`Off`/`SoftwareDeferred`/`Failed`/`HandingOver` не менялись.
+  Реальные триггеры в UI на эмуляторе не воспроизводились.
+- **F3 (сделано, Compiled + Tested host; не закоммичено):** выбран
+  runtime-детект по `/etc/os-release`: `aurora_os_release()` (чистый парсер
+  `ID=auroraos`, кавычки/пробелы, комментарии игнорируются),
+  `running_on_aurora()` (`OnceLock` + чтение `/etc/os-release`, только
+  `cfg(target_os = "linux")`, иначе false),
+  `resolve_with_aurora`/`resolve_effective`: при незаданном `RUNE_CPU_FIRST`
+  и `CpuFirst::Auto` на Авроре → `Only`; любой заданный env/иной режим/
+  обычный Linux без изменений; `effective()` использует это.
+- **По ревью F2/F3:** `crates/rune-host/src/render/warm.rs` `start_for`
+  использует `resolve_effective`, чтобы на Авроре `Auto` + пустой env не
+  запускал спекулятивный GPU-prewarm (на эмуляторе до исправления было
+  `rune: no GPU...` без env, после — исчезло);
+  `crates/rune-host/src/window/cpu_first/feature_warn.rs` учитывает
+  Aurora-дефолт для `warn_missing_cpu_boot`;
+  `crates/rune/src/window/dispatch_env_tests.rs` сделан независимым от ОС
+  хоста; `crates/rune/src/window/win32/handover_tests.rs` обновлён под F2
+  (Windows-only, не компилировался/не запускался, проверен rustfmt-парсингом);
+  `crates/rune/src/window/cpu_first_tests.rs` обновлены/добавлены тесты;
+  новый changelog `changelog/unreleased/2026-12-19-aurora-cpu-only.md`.
+- **Проверки F2/F3 (host):** `cargo test -p rune --lib
+  window::cpu_first::tests` — 27 passed; `cargo test -p rune --lib
+  window::dispatch_env_tests` — 7 passed, 1 ignored (child-тест
+  `effective_env_child` прошёл); `cargo check -p rune-host` — OK
+  (существующие предупреждения); `cargo clippy -p rune-host --lib` — новых
+  замечаний в затронутых файлах нет; `bash scripts/file-size.sh` — errors 0
+  (`cpu_first.rs` 799 строк, `cpu_first_tests.rs` 997).
+- **После F2/F3 на эмуляторе:** финальный RPM переустановлен (`installed:
+  true, verified: true`), запуск без `RUNE_CPU_FIRST` через `audb` и с
+  иконки открывает окно без `rune: no GPU`/`needs the GPU`; прямой запуск с
+  `--fixture ... --scene session --launch-trace` и `RUNE_GPU_LOG=1` рисует
+  сцену без ошибок, marks только `cpu.side`/`frame.first.cpu`, notes пусты.
+- **MCP `aurora-docs`:** в начале сессии работал (`get_doc_versions`,
+  `search`, `get_document` для `desktop_requirements`), затем истёк
+  (`Сессия не найдена или истекла`): список `Permissions` для `.desktop`
+  реального `opencode-desktop` не сверен — блокер opencode-части (не форка).
+  Устройство в сессии 2026-12-19 не проверялось; armv7hl-реальный desktop не
+  собирался (packaging armv7hl пока MVP). Подробности —
+  `../opencode/docs/aurora-desktop.md`, `../opencode/AURORA_HISTORY.md`.
+
+## 2. Правила работы с форком (чтобы не ломать merge и desktop)
+
+- Патч аддитивный: при наличии `xdg_wm_base` поведение desktop Wayland
+  остаётся прежним; аврорские изменения по возможности не меняют поведение
+  других платформ/сценариев.
+- Деградация эффектов и CPU-специфика — **в форке Rune**
+  (`rune-paint`, `rune-cpu-boot`, `rune-host`, `rune-window`), а не в UI-коде
+  opencode. В main opencode — только продуктовые решения (скрыть/отключить
+  ненужное на CPU) через тонкий Aurora-профиль/фичу или отдельный крейт,
+  если без этого не обойтись.
+- Не менять `opencode/packages/desktop` без необходимости; если правка
+  неизбежна — минимальная, за feature/cfg, записанная в `AURORA_FORK.md`.
+- Соблюдать `AGENTS.md` Rune: файлы < 800 строк, тесты в sibling
+  `tests.rs`/`*_tests.rs`, changelog для изменений поведения/сборки,
+  `#![forbid(unsafe_code)]` где принято, не ослаблять существующие тесты,
+  не добавлять зависимости без обоснования, регенерировать протоколы
+  генератором (не руками), не печатать секреты/личные пути.
+- Проверки — `cargo check`/`cargo test` по затронутым крейтам из корня
+  форка; тяжёлые/полные сборки — только по задаче. Эмулятор/устройство —
+  по явному согласованию уровня проверки (AGENTS §7).
+- В конце сессии: обновить этот файл (статусы/решения), при значимых
+  результатах — `../opencode/AURORA_HISTORY.md`; не полагаться на историю
+  чата.
+
+## 3. Задачи (backlog)
+
+- [ ] **F1. Закрепить форк.** По команде оператора: закоммитить изменения в
+      форке (ветка `aurora/mvp` или отдельный публичный форк), получить
+      `rev`/URL; в `../opencode/aurora/Cargo.toml` заменить локальный path
+      `../../rune-aurora/crates/rune` на git-пин форка; для будущей сборки
+      `opencode-desktop` — `[patch]`/пин только для аврорской сборки; не
+      менять пины `packages/desktop` вне аврорской конфигурации; обновить
+      `AURORA_FORK.md`.
+- [ ] **F2. Политика CPU-деградации эффектов — сделано 2026-12-19.**
+      Сначала на полной сборке `opencode-desktop` на эмуляторе включить
+      `RUNE_GPU_LOG=1`/смотреть марки `cpu_first.needs_gpu` и собрать
+      фактический список причин `NeedsGpu` в UI (выполнено: 367 сцен, 0
+      `NeedsGpu`; статические кандидаты — `Effect`, `ElementShader`,
+      `SlugText`, `NativeSurface`, `LayerMask`/`LinearBlend`). Затем в форке
+      (локально для CPU-only/Авроры, не меняя GPU-путь):
+      - `Effect` (слоты `AppCompositor`: egg/office; кастомный Compositor):
+        деградировать через `El::effect_fallback`/пустой слот под CPU-only
+        или отключить egg/office фичи в Aurora-сборке (продуктовое решение);
+      - `ElementShader` (плагин `plugin_host/services/shaders.rs`): без
+        шейдера или отключение плагина/фичи;
+      - `NativeSurface` (browser/office/preview): пустой слот/заглушка на
+        CPU либо отключение панелей/фич на Авроре;
+      - `LayerMask`/`LinearBlend` — проверить, встречаются ли в UI; при
+        необходимости деградировать;
+      - `SlugText`/`OutlineGlyph` — жёсткие блокеры: проверить, возникают ли
+        (дефолт `text-full` — Windfoil); при необходимости fallback на
+        Windfoil/`Off` под CPU-only;
+      - уже деградируют автоматически: `LayerBlur`, `LayerMotionBlur`,
+        `ScrollFadeBlur`, `LayerDropShadow`, `TurnedLayer`, вложенный
+        `BackdropBlur`; верхнеуровневый `backdrop_blur` CPU умеет.
+      Механизм: `crates/rune-paint/src/needs_gpu.rs`
+      (`is_degradable`/`is_cosmetic_modifier`), политика
+      `crates/rune-host/src/window/cpu_first.rs`
+      (`needs_gpu_policy`, `StayOnCpu`/`EscalateAllowSoftware`),
+      `crates/rune-cpu-boot`. Решения — с оглядкой на `rune-host/cpu_first_tests.rs`
+      и `rune`/`rune-window` тесты; не ломать desktop `Auto`/GPU-режим.
+      **Main opencode для этого не править** (только продуктовые отключения
+      через Aurora-профиль при необходимости).
+      **Статус 2026-12-19:** в `cpu_first.rs` для `CpuFirst::Only` в
+      `Waiting | Building` все `degradable` причины кроме `NativeSurface`
+      (`Effect`, `ElementShader`, `LayerMask`, `LinearBlend`, косметика) →
+      `PaintDegraded + StayOnCpu` на первом кадре и mid-session при
+      `Policy::Automatic`/`Pinned`; `NativeSurface` и недеградируемые
+      (`SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`) эскалируют;
+      `Auto`/`Gpu`/`Off`/`SoftwareDeferred`/`Failed`/`HandingOver` не
+      менялись. Проверено unit-тестами (`window::cpu_first::tests` — 27
+      passed) и на эмуляторе после F3; реальные триггеры
+      `Effect`/`ElementShader`/`SlugText` в UI не воспроизводились. Файлы не
+      закоммичены.
+- [x] **F3. Включение CPU-only на Авроре без правок opencode — сделано
+      2026-12-19 (Compiled + Tested host; не закоммичено).** Выбран
+      runtime-детект по `/etc/os-release` в форке: `aurora_os_release()` —
+      чистый парсер `/etc/os-release` (`ID=auroraos`, кавычки/пробелы,
+      комментарии игнорируются); `running_on_aurora()` — `OnceLock` + чтение
+      `/etc/os-release`, только `cfg(target_os = "linux")`, иначе false;
+      `resolve_with_aurora`/`resolve_effective`: при незаданном
+      `RUNE_CPU_FIRST` и `CpuFirst::Auto` на Авроре → `Only`; любой заданный
+      env/иной режим/обычный Linux без изменений; `effective()` использует
+      это. Дополнительно `crates/rune-host/src/render/warm.rs` `start_for`
+      использует `resolve_effective` (на Авроре `Auto`+пустой env не запускает
+      спекулятивный GPU-prewarm), `feature_warn.rs` учитывает Aurora-дефолт.
+      Проверки: `window::dispatch_env_tests` — 7 passed, 1 ignored (child
+      прошёл), `cargo check -p rune-host` OK, `clippy` без новых замечаний,
+      `file-size.sh` errors 0. На эмуляторе запуск без `RUNE_CPU_FIRST`
+      работает без `rune: no GPU`/`needs the GPU`; обычный Linux не затронут
+      (тесты независимы от ОС хоста). Windows-only `win32/handover_tests.rs`
+      не компилировался/не запускался. Зафиксировано в
+      `../opencode/AURORA_FORK.md`.
+- [ ] **F4. Пробелы `wl_shell`/окна:**
+      - размер/масштаб окна: в MVP окно 360×640 на QMP-кадре 360×800 заняло
+        ~180×320; на MVK-T2101 (экран 1200×2000) тап в точку (180,366) попал
+        в кнопку, т. е. окно в (0,0) с scale 1 и на устройстве выглядит
+        мелким — разобраться с scale/window geometry и `qt_surface_extension`
+        (ориентация/статусбар) на эмуляторе/устройстве;
+      - `xdg-popup`/transient/меню, `set_wayland_parent`, minimize, wm-state
+        на `wl_shell` не поддерживаются — нужны in-window fallback меню или
+        отдельные решения;
+      - `qt_surface_extension` generic properties (`STATUSBAR_VISIBLE`,
+        background) и content orientation не отправляются — проверить на
+        устройстве через `aurora-docs`/эксперимент, не добавлять вслепую;
+      - проверить ввод: `wl_seat` (клавиатура/мышь/тач) на эмуляторе/устройстве,
+        `libxkbcommon.so.0`; буфер обмена через `wl_data_device` (проверить
+        `rune-transfer` на Авроре).
+- [ ] **F5. Maliit IME (экранная клавиатура).** `zwp_text_input_v3` на
+      Авроре нет; нужен мост на D-Bus Maliit по образцу проверенного
+      референса (`photocraft/docs/aurora-winit-port.md` §3.6/§11.1), с
+      проверкой через `aurora-docs` и на устройстве/эмуляторе. Крупная
+      отдельная задача; в этот патч не входит.
+- [ ] **F6. Другие платформы:** `armv7hl` (MVK-T2101, Aurora 5.1.6) проверен
+      для MVP на уровне Device: cross `opencode/aurora/Dockerfile.armv7hl`
+      (Ubuntu 22.04/GCC 12, glibc 2.35 ≤ 2.38), RSS ≈ 30 МБ, окно/ввод
+      работают. Остаётся `aarch64` (TrustPhone T1, 5.2.2): тулчейн 1.99.1,
+      sysroot Platform SDK build-target, glibc ≤ 2.38, память CPU-рендера
+      (`wl_shm` 3 слота), недостающие системные библиотеки; полный
+      `opencode-desktop` на 2026-12-19 собран и проверен на эмуляторе x86_64
+      (`../opencode/docs/aurora-desktop.md`), но на armv7hl ещё нет (там
+      MVP), устройство 2026-12-19 не проверялось.
+- [ ] **F7. Гигиена форка/апстрима:** при добавлении кода — changelog в
+      `changelog/unreleased/`, обновление комментариев/счётчиков, прогон
+      `cargo check`/`cargo test` затронутых крейтов, проверка
+      `scripts/file-size.sh`/`scripts/folder-shape.sh` при необходимости,
+      `git diff` без личных путей/секретов.
+
+## 4. Полезные команды и факты окружения
+
+- Генерация Wayland-протоколов (XML-корни):
+  ```sh
+  cd rune-aurora
+  node tools/gen-wayland-protocols.mjs \
+    /usr/share/wayland \
+    ~/.cargo/registry/src/index.crates.io-*/wayland-protocols-0.32.13/protocols \
+    ~/.cargo/registry/src/index.crates.io-*/wayland-protocols-wlr-0.3.12/wlr-protocols \
+    ~/.cargo/registry/src/index.crates.io-*/wayland-protocols-plasma-0.3.12/plasma-wayland-protocols/src/protocols
+  ```
+- Тулчейн Rune/opencode: Rust `1.99.1` (установлен; `rust-toolchain.toml`
+  в форке/`opencode/packages/desktop`).
+- Сборка/запуск MVP на эмуляторе:
+  `../opencode/packaging/aurora/build.sh armv7hl` (для armv7hl) или
+  `AURORA_INSTALL=1 AURORA_RUN=1 ./build.sh` (x86_64), лог —
+  `audb --device emulator logs -n 200` (на 5.2.0.180 нет
+  `journalctl --namespace=apps`, это с 5.2.1).
+- Сборка реального `opencode-desktop` (x86_64, эмулятор) через
+  `../opencode/packaging/aurora/build.sh x86_64`: config-патч Cargo и копия
+  `Cargo.lock` создаются в `../opencode/packaging/aurora/.aurora-build/`
+  (в git не коммитятся; `packages/desktop/Cargo.toml`/`Cargo.lock` не
+  меняются). При нехватке места/нужен внешний target:
+  `AURORA_DESKTOP_TARGET_DIR=<каталог> AURORA_BUILD_JOBS=8 ./build.sh x86_64`;
+  при холодном кэше `crates/terminal/build.rs` скачивает Zig 0.17/Ghostty
+  (кэш `~/.cache/seer/ghostty-vt`). Артефакт —
+  `<target>/release-quick/opencode-desktop`, затем `bin/x86_64/ru.lifeteo.opencode`.
+- Обновление форка/проверки (host):
+  `cargo test -p rune --lib window::cpu_first::tests`,
+  `cargo test -p rune --lib window::dispatch_env_tests`,
+  `cargo check -p rune-host`, `cargo clippy -p rune-host --lib`,
+  `bash scripts/file-size.sh`. Windows-only
+  `crates/rune/src/window/win32/handover_tests.rs` на Linux не компилируется.
+- Важные факты по Авроре (проверять через `aurora-docs`, версия 5.2.0):
+  композитор Lipstick/QtWayland без `xdg_wm_base`, есть `wl_shell` v1;
+  Vulkan API с 5.2 (но на 5.1 нет; на эмуляторе/устройстве наличие ICD не
+  проверено); Rune Linux GPU = прямой Vulkan (`gles` no-op), CPU-путь —
+  `CpuFirst::Only`/`cpu-boot` + `wl_shm`.
+
+## 5. Журнал решений и вопросов (дополнять по мере работы)
+
+| Дата | Решение/вопрос | Статус |
+|---|---|---|
+| 2026-12-18 | Оконный слой Авроры: аддитивный fallback `wl_shell` + `qt_surface_extension`, xdg остаётся приоритетным. | сделано, проверено на эмуляторе x86_64 |
+| 2026-12-18 | CPU-режим MVP: `CpuFirst::Only` + `cpu-boot/text-full/embedded-sans`, без Vulkan. | сделано, проверено на эмуляторе |
+| 2026-12-18 | Деградацию эффектов делать в форке Rune, не в main opencode; продуктовые отключения — через Aurora-профиль. | принято, задача F2 |
+| 2026-12-18 | Нужно ли включать `CpuFirst::Only` по умолчанию на Авроре в самом Rune (по `/etc/os-release`) или через launcher/env? | решено 2026-12-19 (F3): runtime-детект по `/etc/os-release`; сделано и проверено на host + эмуляторе x86_64 |
+| 2026-12-18 | Нужно ли отключать browser/office/egg на Авроре или делать CPU-заглушки? | решено 2026-12-19 (F2): деградируемые причины кроме `NativeSurface` → `PaintDegraded + StayOnCpu`; `NativeSurface`/`SlugText`/`OutlineGlyph` эскалируют; реальные триггеры в UI не воспроизводились |
+| 2026-12-18 | MVP (wl_shell + CPU) проверен на реальном устройстве MVK-T2101 (Aurora 5.1.6.110, armv7hl): окно, ввод (touchscreen), без Vulkan/EGL, RSS ≈ 30 МБ. | проверено (Device) |
+| 2026-12-18 | Штатный образ cross 0.2.5 (Ubuntu 16.04, glibc 2.23) не линкует Rune (`gettid`/`memfd_create`); нужен образ Ubuntu 22.04/GCC 12 (glibc 2.35). | записано в `opencode/aurora/Dockerfile.armv7hl` |
+| 2026-12-18 | MCP `aurora-docs` в сессии недоступен («Сессия не найдена или истекла»); новые решения по документации Авроры не принимались. | блокер на проверку/повтор |
+| 2026-12-19 | F2: в `needs_gpu_policy` для `CpuFirst::Only` все `degradable` причины кроме `NativeSurface` (`Effect`, `ElementShader`, `LayerMask`, `LinearBlend`, косметика) → `PaintDegraded + StayOnCpu` на первом кадре и mid-session при `Automatic`/`Pinned`; `NativeSurface` и `SlugText`/`OutlineGlyph`/`UnknownKind`/`Target` эскалируют; `Auto`/`Gpu`/`Off`/`SoftwareDeferred`/`Failed`/`HandingOver` не менялись. | сделано (Compiled + Tested host; не закоммичено); реальные триггеры в UI не воспроизводились |
+| 2026-12-19 | F3: выбран runtime-детект Авроры по `/etc/os-release` (`ID=auroraos`, `OnceLock`, только `cfg(target_os = "linux")`); при незаданном `RUNE_CPU_FIRST` и `CpuFirst::Auto` → `Only`, обычный Linux/заданный env без изменений. | сделано (Compiled + Tested host; не закоммичено); проверено на эмуляторе x86_64 |
+| 2026-12-19 | Prewarm: `crates/rune-host/src/render/warm.rs` `start_for` использует `resolve_effective`, чтобы на Авроре `Auto`+пустой env не запускал спекулятивный GPU-prewarm (до фикса `rune: no GPU...` без env, после — пропало); `feature_warn.rs` учитывает Aurora-дефолт. | сделано; проверено на эмуляторе x86_64 |
+| 2026-12-19 | Windows-only `crates/rune/src/window/win32/handover_tests.rs` обновлён под F2. | не компилировался/не запускался (только rustfmt-парсинг) — открыто |
+| 2026-12-19 | NeedsGpu-скан 367 сцен на эмуляторе до F2/F3: 0 `needs the GPU`/`panic`/`no GPU`, 0 марок `cpu_first.needs_gpu`/`degraded_paint`; базовый UI на CPU идёт без блокеров. | выполнено (Emulator x86_64) |
+| 2026-12-19 | Реальный `opencode-desktop` (x86_64) с этим форком (config-патч в `.aurora-build/`) собран, подписан, установлен и запущен на эмуляторе AuroraOS-5.2.0.180 (без `RUNE_CPU_FIRST`, без Vulkan/EGL/GLES, `VmRSS` ≈ 142 696 кБ, 16 потоков). | проверено (Emulator x86_64); устройство не проверялось |
+| 2026-12-19 | MCP `aurora-docs` в начале сессии работал (`desktop_requirements`), затем истёк; список `Permissions` для `.desktop` не сверен, `Permissions=` пуст; локальный сервер/`opencode-cli` в пакет не входит (sidecar: `GET /api/plugin ... Operation not supported (os error 95)`). | блокер/следующая задача для opencode-части (не форка) |
