@@ -33,3 +33,32 @@ pub fn var_os(name: &str) -> Option<std::ffi::OsString> {
 pub fn flag(name: &str) -> bool {
     matches!(var(name).as_deref(), Some("1" | "true" | "TRUE" | "yes"))
 }
+
+/// Returns `true` when `/etc/os-release` content declares Aurora OS (`ID=auroraos`), ignoring
+/// surrounding whitespace, matching quotes around the value, and comment lines without `=`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn aurora_os_release(content: &str) -> bool {
+    content.lines().any(|line| {
+        let Some((key, value)) = line.split_once('=') else { return false; };
+        key.trim() == "ID"
+            && value.trim().trim_matches(|c| c == '"' || c == '\'').eq("auroraos")
+    })
+}
+
+/// Returns `true` on Linux when `/etc/os-release` declares Aurora OS (`ID=auroraos`).
+///
+/// Cached once per process; always `false` off Linux (including `wasm32`).
+pub fn running_on_aurora() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static AURORA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AURORA.get_or_init(|| {
+            std::fs::read_to_string("/etc/os-release")
+                .is_ok_and(|content| aurora_os_release(&content))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}

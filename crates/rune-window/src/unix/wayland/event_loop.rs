@@ -32,6 +32,7 @@ use crate::unix::poll_loop::{WakePipe, poll_fds};
 use crate::window::{ActivationToken, Fullscreen, Theme, WindowAttributes};
 
 use super::WaylandOwnedDisplay;
+use super::aurora::{WlShellMode, wl_shell_mode};
 use super::output::OutputInfo;
 use super::seat::keyboard::fire_repeat_timer;
 use super::seat::serial::{register_live_display, unregister_live_display};
@@ -190,16 +191,14 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             }
             let fullscreen = attrs.fullscreen.is_some();
             let maximized = attrs.maximized && !fullscreen;
-            if fullscreen {
-                shell_surface.set_fullscreen(
+            match wl_shell_mode(fullscreen, maximized) {
+                WlShellMode::Fullscreen => shell_surface.set_fullscreen(
                     wl_shell_surface::FullscreenMethod::Default,
                     0,
                     None,
-                );
-            } else if maximized {
-                shell_surface.set_maximized(None);
-            } else {
-                shell_surface.set_toplevel();
+                ),
+                WlShellMode::Maximized => shell_surface.set_maximized(None),
+                WlShellMode::Toplevel => shell_surface.set_toplevel(),
             }
             let fractional_scale = state.fractional_scale_manager.as_ref().map(|mgr| {
                 mgr.get_fractional_scale(&wl_surface, &self.qh, WindowObjectData(window_id))
@@ -230,11 +229,33 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             None
         };
 
-        let initial_size = attrs
+        // Aurora OS (wl_shell): portrait content and no system status-bar overlay, sent before
+        // the first `wl_surface.commit()` below. Other Linux Wayland compositors are unchanged.
+        #[cfg(feature = "wayland-full")]
+        if wl_shell_surface.is_some() && rune_core::env::running_on_aurora() {
+            if let Some(ext) = qt_extended_surface.as_ref() {
+                super::aurora::configure_qt_extended_surface(ext);
+            }
+        }
+
+        let requested_size = attrs
             .inner_size
             .map(|s| s.to_logical::<u32>(1.0))
             .unwrap_or_else(|| LogicalSize::new(800, 600));
-        let initial_size = LogicalSize::new(initial_size.width.max(1), initial_size.height.max(1));
+        let aurora_wl_shell = wl_shell_surface.is_some() && rune_core::env::running_on_aurora();
+        let monitor_size = if aurora_wl_shell {
+            let monitors = state.monitors.lock().unwrap();
+            super::aurora::largest_output_size(
+                monitors.iter().filter_map(OutputInfo::committed_snapshot),
+            )
+        } else {
+            None
+        };
+        let initial_size = super::aurora::wl_shell_initial_size(
+            aurora_wl_shell,
+            monitor_size,
+            requested_size,
+        );
 
         let mut win_state = WaylandWindowState {
             conn: self.conn.clone(),

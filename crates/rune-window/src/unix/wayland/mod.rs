@@ -2,6 +2,7 @@
 //!
 //! Zero `smithay-client-toolkit`, zero `calloop`, zero `wayland-cursor`, zero `xcursor`.
 
+pub(crate) mod aurora;
 pub(crate) mod cursor;
 pub(crate) mod dispatch;
 pub(crate) mod event_loop;
@@ -70,6 +71,8 @@ impl DisplayBackend for WaylandOwnedDisplay {
     }
 }
 
+#[cfg(test)]
+mod aurora_tests;
 #[cfg(test)]
 mod frame_callback_tests;
 #[cfg(test)]

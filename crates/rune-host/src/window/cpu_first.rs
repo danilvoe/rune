@@ -158,20 +158,7 @@ pub enum CpuFirst {
 }
 
 #[doc(hidden)] pub fn aurora_os_release(content: &str) -> bool {
-    content.lines().any(|line| {
-        let Some((key, value)) = line.split_once('=') else { return false; };
-        key.trim() == "ID" && value.trim().trim_matches(|c| c == '"' || c == '\'').eq("auroraos")
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn running_on_aurora() -> bool {
-    static AURORA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AURORA.get_or_init(|| std::fs::read_to_string("/etc/os-release").is_ok_and(|c| aurora_os_release(&c)))
-}
-#[cfg(not(target_os = "linux"))]
-const fn running_on_aurora() -> bool {
-    false
+    rune_core::env::aurora_os_release(content)
 }
 
 impl CpuFirst {
@@ -205,7 +192,7 @@ impl CpuFirst {
     }
 
     #[doc(hidden)] pub fn resolve_effective(self, env: Option<&str>) -> Self {
-        self.resolve_with_aurora(env, running_on_aurora())
+        self.resolve_with_aurora(env, rune_core::env::running_on_aurora())
     }
 
     /// Effective mode on desktop, resolving `RUNE_CPU_FIRST` over `self` (unset `Auto` -> `Only` on Aurora OS).

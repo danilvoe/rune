@@ -18,7 +18,12 @@ pub fn format_missing_cpu_boot_warning(
     env_name: &str,
     env: Option<&str>,
 ) -> Option<String> {
-    format_missing_cpu_boot_warning_with_aurora(configured, env_name, env, super::running_on_aurora())
+    format_missing_cpu_boot_warning_with_aurora(
+        configured,
+        env_name,
+        env,
+        rune_core::env::running_on_aurora(),
+    )
 }
 
 /// Pure form of [`format_missing_cpu_boot_warning`] with an explicit Aurora OS flag.

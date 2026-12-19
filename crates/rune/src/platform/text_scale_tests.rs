@@ -423,3 +423,28 @@ fn text_scale_presets_and_test_overrides_take_precedence_on_x11_and_wayland() {
     );
     assert_eq!(x11_os, 1.0);
 }
+
+#[test]
+fn aurora_linux_scale_is_two_x_without_os_probe_and_keeps_override_precedence() {
+    assert_eq!(sanitize(AURORA_UI_SCALE), Some(2.0));
+    assert_eq!(
+        resolve_aurora_linux_scale(true, || panic!("Aurora must not probe portal or GSettings")),
+        AURORA_UI_SCALE,
+    );
+    assert_eq!(resolve_aurora_linux_scale(false, || 1.25), 1.25);
+    assert_eq!(resolve_aurora_linux_scale(false, || DEFAULT), DEFAULT);
+
+    // RUNE_TEXT_SCALE and test overrides still take precedence over the Aurora platform scale.
+    let env_preset = resolve_with_overrides(
+        None,
+        parse_env("1.5"),
+        || resolve_aurora_linux_scale(true, || panic!("preset must win over Aurora scale")),
+    );
+    assert_eq!(env_preset, 1.5);
+    let test_override = resolve_with_overrides(
+        Some(1.75),
+        parse_env("1.5"),
+        || resolve_aurora_linux_scale(true, || panic!("test override must win over Aurora scale")),
+    );
+    assert_eq!(test_override, 1.75);
+}

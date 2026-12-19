@@ -147,6 +147,23 @@ const IOS_DEFAULT_BODY_PT: f64 = 17.0;
     resolve_with_overrides(override_scale, preset(), platform_cached)
 }
 
+/// Logical UI scale used on Aurora OS, whose compositor exposes no Settings portal/GSettings text
+/// scale (`wl_output` reports 720x1600 at scale 1 on the reference emulator and 1200x2000/720x1600
+/// devices at scale 1 too). Rune draws a 2x UI like the reference Aurora WinIT/slint apps; if an
+/// Aurora compositor ever also reports `wl_output.scale >= 2`, this density and the window scale
+/// would multiply, so revisit this then. `RUNE_TEXT_SCALE` still overrides it explicitly.
+#[doc(hidden)] pub const AURORA_UI_SCALE: f32 = 2.0;
+
+/// Resolves the Linux text-size scale factor: Aurora OS uses [`AURORA_UI_SCALE`] without probing
+/// the settings portal or GSettings; every other Linux system uses `fallback`.
+#[cfg(any(test, feature = "test-hooks", target_os = "linux"))]
+#[doc(hidden)] pub fn resolve_aurora_linux_scale(
+    aurora: bool,
+    fallback: impl FnOnce() -> f32,
+) -> f32 {
+    if aurora { AURORA_UI_SCALE } else { fallback() }
+}
+
 /// Active Linux display backend for system text-scale resolution.
 #[cfg(any(test, feature = "test-hooks", target_os = "linux"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +229,8 @@ fn env_winit_x11_scale_override() -> bool {
 /// samples X11 `Xft/DPI` / `Xft.dpi` when running on X11/XWayland.
 #[cfg(target_os = "linux")]
 #[doc(hidden)] pub fn set_linux_display(wayland: bool) {
+    // Warm the one-shot `/etc/os-release` Aurora check off the first paint/redraw path.
+    let _ = rune_core::env::running_on_aurora();
     LINUX_DISPLAY.set_display(
         wayland,
         crate::platform::preferences::left_to_app(),
@@ -263,20 +282,24 @@ fn raw_linux_text_scale() -> f32 {
 
 #[cfg(target_os = "linux")]
 fn platform_current() -> f32 {
-    LINUX_DISPLAY.resolve_current(
-        crate::platform::preferences::left_to_app(),
-        env_winit_x11_scale_override(),
-        read_x11_xft_dpi,
-        raw_linux_text_scale,
-    )
+    resolve_aurora_linux_scale(rune_core::env::running_on_aurora(), || {
+        LINUX_DISPLAY.resolve_current(
+            crate::platform::preferences::left_to_app(),
+            env_winit_x11_scale_override(),
+            read_x11_xft_dpi,
+            raw_linux_text_scale,
+        )
+    })
 }
 
 #[cfg(target_os = "linux")]
 fn platform_cached() -> f32 {
-    LINUX_DISPLAY.resolve_cached(
-        crate::platform::preferences::left_to_app(),
-        raw_linux_text_scale,
-    )
+    resolve_aurora_linux_scale(rune_core::env::running_on_aurora(), || {
+        LINUX_DISPLAY.resolve_cached(
+            crate::platform::preferences::left_to_app(),
+            raw_linux_text_scale,
+        )
+    })
 }
 
 #[cfg(target_os = "macos")]
