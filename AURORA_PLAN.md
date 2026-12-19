@@ -20,23 +20,29 @@
   ветка создана и запушена в форк `danilvoe/rune` 2026-12-19). Коммиты
   ветки: `98b49f21` (wl_shell), `61754083` (F2/F3), `62276728` (AURORA_PLAN),
   `032693b8` (замечания ревью), `ce0e208a`, `be25c1fe`, `fffcd2ed`,
-  `884a8069`, `79bcdb16` (F4: окно/масштаб/qt_surface_extension на Авроре)
-  и последующие docs-коммиты (HEAD ветки — обновления плана/заметок).
+  `884a8069`, `79bcdb16` (F4: окно/масштаб/qt_surface_extension на Авроре),
+  `baca8d1e` (F5: Maliit IME через peer-D-Bus на Авроре) и последующие
+  docs-коммиты (HEAD ветки — обновления плана/заметок).
   `origin`
   перенастроен на `https://github.com/danilvoe/rune.git`; форк использует
   `opencode/aurora/Cargo.toml` и config-патч `packaging/aurora/build.sh`
-  (закреплена ревизия `79bcdb16ec95a662943826f2fd2ac5a7f7746d03` ветки `aurora`).
-  Текущий прогресс: F1–F4 закрыты в объёме host + Emulator x86_64 (F4:
+  (закреплена ревизия `baca8d1e9e8b0517a011b0cd6df8d738d245b01e` ветки `aurora`).
+  Текущий прогресс: F1–F5 закрыты в объёме host + Emulator x86_64 (F4:
   геометрия/масштаб окна, qt_surface_extension, меню/ввод; clipboard —
-  частично, см. F4); открыты F5 (Maliit), F6 (armv7hl/aarch64 desktop,
-  реальные триггеры NeedsGpu, Windows-тест, устройство), F7 (гигиена).
+  частично, см. F4; F5: Maliit IME, клавиатура/ввод/Backspace/скрытие по
+  фокусу); дополнительно 2026-12-19 в opencode-слое для эмулятора x86_64
+  закрыты `Permissions=Internet;UserDirs`, XDG-пути песочницы и встроенный
+  `opencode-cli` 2.6.3 (локальный сервер, `/api/plugin` 200, данные
+  сохраняются); открыты F6 (armv7hl/aarch64 desktop, реальные триггеры
+  NeedsGpu, Windows-тест, устройство), F7 (гигиена), prompt-текст
+  draft-композера opencode (существующая проблема UI).
 - Назначение форка: платформенные/политические отличия Rune для ОС Аврора
   (оконный слой, CPU-политика деградации, при необходимости IME/платформа),
   чтобы **не менять основной код opencode** и сохранять чистоту merge
   `dev` → `avrora`. Все отличия фиксируются в
   `../opencode/AURORA_FORK.md`.
 - Кто использует: MVP-крейт `../opencode/aurora` (git-зависимость от форка
-  `https://github.com/danilvoe/rune.git`, ветка `aurora`, закреплённая ревизия `79bcdb16ec95a662943826f2fd2ac5a7f7746d03`,
+  `https://github.com/danilvoe/rune.git`, ветка `aurora`, закреплённая ревизия `baca8d1e9e8b0517a011b0cd6df8d738d245b01e`,
   фичи `cpu-boot`, `text-full`, `embedded-sans`); реальный `opencode-desktop`
   через config-патч `[patch."https://github.com/anomalyco/rune"]` в
   `../opencode/packaging/aurora/build.sh` (x86_64, тот же форк/`rev`, без правки
@@ -318,11 +324,39 @@
         `theme_pixel_ratio`/высота статусбара), copy/paste в UI, возможный
         overflow кнопок в узком диалоге opencode (не Rune), `wl_shell`
         transient/вторые окна (сейчас все окна на Авроре во весь экран).
-- [ ] **F5. Maliit IME (экранная клавиатура).** `zwp_text_input_v3` на
-      Авроре нет; нужен мост на D-Bus Maliit по образцу проверенного
-      референса (`photocraft/docs/aurora-winit-port.md` §3.6/§11.1), с
-      проверкой через `aurora-docs` и на устройстве/эмуляторе. Крупная
-      отдельная задача; в этот патч не входит.
+- [x] **F5. Maliit IME (экранная клавиатура) — сделано 2026-12-19
+      (Compiled + Tested host; Emulator x86_64; коммит `baca8d1e`,
+      запушен в `origin/aurora`).**
+      - `zwp_text_input_v3` на Авроре нет; реализован peer-D-Bus мост:
+        `rune-dbus::Connection::connect_peer_address` (SASL `EXTERNAL` +
+        `NEGOTIATE_UNIX_FD` без `Hello`), `rune-window` с optional
+        `rune-dbus` в фиче `wayland-full`, модуль
+        `unix/wayland/maliit/{mod.rs,machine.rs,client.rs,tests.rs}`:
+        ленивый поток `rune-maliit-ime`, подключение к `org.maliit.server`
+        (или `$XDG_RUNTIME_DIR/maliit-server/dbus-socket`), экспорт
+        `/com/meego/inputmethod/inputcontext`, вызовы
+        `activateContext`/`updateWidgetInformation`/`showInputMethod`/
+        `hideInputMethod`/`reset`, приём `commitString`/`updatePreedit`/
+        `keyEvent`/остальных callback'ов; явная машина состояний
+        (`Inactive`/`Active`, `PreeditState`/`PanelState`), reconnect 500 мс,
+        `Disabled` при обрыве/выходе воркера; интеграция в
+        `state.rs`/`event_loop.rs` через `extra_fd` `poll(2)` только на
+        Авроре при отсутствии v3 text-input manager (обычный Wayland/xdg
+        не меняется).
+      - Проверки host: `rune-window` 129 passed, `rune-dbus` 36 passed,
+        `cargo check` (wayland-core/wayland/без фич/x11) OK, clippy без новых
+        замечаний, `file-size.sh`/`folder-shape.sh` errors 0; changelog
+        `2026-12-19-aurora-maliit-ime.md`, `2026-12-19-rune-dbus-peer-connect.md`.
+      - Эмулятор x86_64: клавиатура появляется при фокусе поля и скрывается
+        при уходе фокуса/открытии меню; `audb text "abc"` визуально вставляет
+        текст в поиске проектов, Backspace приходит как `KeyboardInput` и
+        удаляет символ; в draft-композере модель обновляется, но сам текст
+        prompt-поля не отрисовывается — существующая проблема UI opencode,
+        не Maliit. В opencode-слое обновлён пин форка на `baca8d1e…`.
+      - Остаётся: проверка на TrustPhone T1 (5.2.2)/MVK-T2101 (5.1.6,
+        armv7hl) и других песочницах; preedit/замена диапазонов Maliit,
+        `imInitiatedHide`/`activationLostEvent` на реальном устройстве;
+        prompt-текст draft-композера opencode (отдельная задача UI).
 - [ ] **F6. Другие платформы:** `armv7hl` (MVK-T2101, Aurora 5.1.6) проверен
       для MVP на уровне Device: cross `opencode/aurora/Dockerfile.armv7hl`
       (Ubuntu 22.04/GCC 12, glibc 2.35 ≤ 2.38), RSS ≈ 30 МБ, окно/ввод
@@ -403,3 +437,5 @@
 | 2026-12-19 | MCP `aurora-docs` работал с перерывами, затем восстановился; для `.desktop` сверено и добавлено `Permissions=Internet`; доступ к файлам/`UserDirs` не заявлялся; локальный сервер/`opencode-cli` в пакет не входит (sidecar: `GET /api/plugin ... Operation not supported (os error 95)`). | сеть проверена; файлы/CLI — следующая задача для opencode-части (не форка) |
 | 2026-12-19 | F4: на эмуляторе 5.2.0.180 `wl_output` 720×1600 scale 1, `set_toplevel` без configure, `set_fullscreen`/`set_maximized` → configure 720×1600; `STATUSBAR_VISIBLE=false` (`[0,0,0,1,0,0]`) скрывает статусбар, `set_content_orientation_mask(1)` принимается; в форке Aurora+wl_shell окно получает размер монитора, 2× UI через `text_scale` (2.0, без portal/GSettings), portrait+`STATUSBAR_VISIBLE=false` перед первым commit. | сделано (Compiled + Tested host, коммит `79bcdb16`; проверено на эмуляторе x86_64); устройство/5.1.6 не проверялось |
 | 2026-12-19 | F4-ограничения: на layout 360 pt в live-диалоге opencode «Сервер OpenCode не найден» текст третьей кнопки выходит за край (UI opencode); copy/paste в UI не проверен; второй/дочерние окна на wl_shell тоже открываются во весь экран; если `wl_output.scale>=2`, 2× text scale и scale окна перемножатся. | зафиксировано; устройство и UI opencode — отдельно |
+| 2026-12-19 | M1+ emulator x86_64 (без изменений форка Rune): `Permissions=Internet;UserDirs`, локальный детект Авроры в opencode `dirs.rs` с XDG-корнями в whitelisted `~/.local/share|.config|.cache/ru.lifeteo/opencode` (+ state) и пробросом sidecar, `opencode-cli` 2.6.3 в `/usr/libexec/ru.lifeteo.opencode/` + версия в `/usr/share/...`; на эмуляторе `/api/plugin` 200, проект в `~/Documents` создаётся, данные переживают перезапуск; `cargo check` с апстрим-пином — OK, `guardrails` 14/14. | сделано (Emulator x86_64 + host); устройство не проверялось; Bun CLI только x86_64 |
+| 2026-12-19 | F5: Maliit IME через peer-D-Bus (`org.maliit.server` → `/com/meego/inputmethod/inputcontext`), `rune-dbus::Connection::connect_peer_address`, `rune-window` мост с явной машиной состояний и pollable wake-каналами; на эмуляторе клавиатура/ввод/Backspace/скрытие по фокусу работают, `audb text "abc"` в поиске проектов отображается; пин opencode обновлён на `baca8d1e…`. | сделано (Compiled + Tested host; Emulator x86_64; коммит `baca8d1e` в ветке `aurora`, запушен); устройство/5.1.6 не проверялось; prompt draft-композера opencode не отрисовывается (UI, не Maliit) |
