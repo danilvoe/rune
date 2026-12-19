@@ -28,12 +28,12 @@
   чтобы **не менять основной код opencode** и сохранять чистоту merge
   `dev` → `avrora`. Все отличия фиксируются в
   `../opencode/AURORA_FORK.md`.
-- Кто использует: MVP-крейт `../opencode/aurora` (path-зависимость
-  `../../rune-aurora/crates/rune`, фичи `cpu-boot`, `text-full`,
-  `embedded-sans`); реальный `opencode-desktop` через config-патч
-  `[patch."https://github.com/anomalyco/rune"]` в
-  `../opencode/packaging/aurora/build.sh` (x86_64, без правки манифестов
-  `packages/desktop`). Упаковка и запуск на эмуляторе —
+- Кто использует: MVP-крейт `../opencode/aurora` (git-зависимость от форка
+  `https://github.com/danilvoe/rune.git`, ветка `aurora`, закреплённая ревизия `ce0e208a5208ce1375e5fcc551b8bf42ffc414cd`,
+  фичи `cpu-boot`, `text-full`, `embedded-sans`); реальный `opencode-desktop`
+  через config-патч `[patch."https://github.com/anomalyco/rune"]` в
+  `../opencode/packaging/aurora/build.sh` (x86_64, тот же форк/`rev`, без правки
+  манифестов `packages/desktop`). Упаковка и запуск на эмуляторе —
   `../opencode/packaging/aurora/README.md`.
 
 ### Уже сделано (2026-12-18)
