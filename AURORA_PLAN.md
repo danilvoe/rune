@@ -156,7 +156,7 @@
 - **MCP `aurora-docs`:** в начале сессии работал (`get_doc_versions`,
   `search`, `get_document` для `desktop_requirements`), затем истёк
   (`Сессия не найдена или истекла`): список `Permissions` для `.desktop`
-  реального `opencode-desktop` не сверен — блокер opencode-части (не форка).
+  реального `opencode-desktop` позже сверен (MCP восстановился): добавлено `Permissions=Internet`; доступ к файлам/`UserDirs` — отдельная задача opencode-части.
   Устройство в сессии 2026-12-19 не проверялось; armv7hl-реальный desktop не
   собирался (packaging armv7hl пока MVP). Подробности —
   `../opencode/docs/aurora-desktop.md`, `../opencode/AURORA_HISTORY.md`.
@@ -292,7 +292,7 @@
 ### Замечания ревью 2026-12-19 (зафиксированы)
 
 - Исправлено: prewarm GPU на Авроре (`warm.rs` → `resolve_effective`, на эмуляторе исчезло `rune: no GPU...`); `warn_missing_cpu_boot` учитывает Aurora-дефолт; `dispatch_env_tests` не зависит от ОС хоста; относительный `AURORA_DESKTOP_TARGET_DIR` нормализован.
-- Открыто: Windows-only `win32/handover_tests.rs` обновлён, но не компилировался/не запускался; `cpu_first_tests.rs` — 997/1000 строк (новые тесты выносить в отдельный файл); стилистическая заметка к `trim_matches` (clippy новых замечаний не дал); реальные триггеры `Effect`/`ElementShader`/`SlugText` в UI не воспроизводились; `Permissions=` для `.desktop` не сверен (MCP `aurora-docs` истёк) — блокер opencode-части, не форка.
+- Открыто: Windows-only `win32/handover_tests.rs` обновлён, но не компилировался/не запускался; `cpu_first_tests.rs` — 997/1000 строк (новые тесты выносить в отдельный файл); стилистическая заметка к `trim_matches` (clippy новых замечаний не дал); реальные триггеры `Effect`/`ElementShader`/`SlugText` в UI не воспроизводились; `Permissions=Internet` добавлен и сверен с `aurora-docs` 5.2.0 (MCP восстановился); доступ к файлам/`UserDirs` — отдельная задача opencode-части.
 
 ## 4. Полезные команды и факты окружения
 
@@ -351,4 +351,4 @@
 | 2026-12-19 | Windows-only `crates/rune/src/window/win32/handover_tests.rs` обновлён под F2. | не компилировался/не запускался (только rustfmt-парсинг) — открыто |
 | 2026-12-19 | NeedsGpu-скан 367 сцен на эмуляторе до F2/F3: 0 `needs the GPU`/`panic`/`no GPU`, 0 марок `cpu_first.needs_gpu`/`degraded_paint`; базовый UI на CPU идёт без блокеров. | выполнено (Emulator x86_64) |
 | 2026-12-19 | Реальный `opencode-desktop` (x86_64) с этим форком (config-патч в `.aurora-build/`) собран, подписан, установлен и запущен на эмуляторе AuroraOS-5.2.0.180 (без `RUNE_CPU_FIRST`, без Vulkan/EGL/GLES, `VmRSS` ≈ 142 696 кБ, 16 потоков). | проверено (Emulator x86_64); устройство не проверялось |
-| 2026-12-19 | MCP `aurora-docs` в начале сессии работал (`desktop_requirements`), затем истёк; список `Permissions` для `.desktop` не сверен, `Permissions=` пуст; локальный сервер/`opencode-cli` в пакет не входит (sidecar: `GET /api/plugin ... Operation not supported (os error 95)`). | блокер/следующая задача для opencode-части (не форка) |
+| 2026-12-19 | MCP `aurora-docs` работал с перерывами, затем восстановился; для `.desktop` сверено и добавлено `Permissions=Internet`; доступ к файлам/`UserDirs` не заявлялся; локальный сервер/`opencode-cli` в пакет не входит (sidecar: `GET /api/plugin ... Operation not supported (os error 95)`). | сеть проверена; файлы/CLI — следующая задача для opencode-части (не форка) |
