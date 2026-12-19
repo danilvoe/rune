@@ -2426,6 +2426,7 @@ dependencies = [
  "raw-window-handle",
  "rune-alloc",
  "rune-core",
+ "rune-dbus",
  "rune-objc",
  "rune-unix",
  "rune-wayland",

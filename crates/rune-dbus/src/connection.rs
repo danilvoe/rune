@@ -145,6 +145,18 @@ impl Connection {
         Self::connect_addr(&addr, timeout)
     }
 
+    /// Connects to a peer-to-peer D-Bus endpoint without sending `org.freedesktop.DBus.Hello`.
+    ///
+    /// Used by services whose private D-Bus socket is a direct peer connection rather than a
+    /// message bus (for example Maliit's input-method socket).
+    pub fn connect_peer_address(address: &str, timeout: Duration) -> Result<Self> {
+        let addr = Address::parse(address)?;
+        let deadline = now().checked_add(timeout);
+        let stream = addr.connect_until(deadline)?;
+        let auth_res = auth::authenticate(stream.as_fd(), sys::geteuid(), deadline)?;
+        Self::from_parts(stream, None, auth_res.unix_fd)
+    }
+
     fn connect_addr(addr: &Address, timeout: Duration) -> Result<Self> {
         let deadline = now().checked_add(timeout);
         let stream = addr.connect_until(deadline)?;

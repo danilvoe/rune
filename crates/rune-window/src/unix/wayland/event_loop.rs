@@ -511,12 +511,17 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
         self.conn.flush().ok();
         if let Some(guard) = self.event_queue.prepare_read() {
             let display_fd = guard.connection_fd().as_raw_fd();
-            let ready = poll_fds(display_fd, self.wake_pipe.read_fd(), None, timeout).map_err(|e| {
-                EventLoopError::Os(OsError::new(format!("Wayland poll failed: {e}")))
-            })?;
+            let maliit_fd = self.state.borrow().maliit_poll_fd();
+            let ready = poll_fds(display_fd, self.wake_pipe.read_fd(), maliit_fd, timeout)
+                .map_err(|e| {
+                    EventLoopError::Os(OsError::new(format!("Wayland poll failed: {e}")))
+                })?;
             if ready.wake_readable {
                 self.wake_pipe.drain();
                 self.state.borrow_mut().dispatched_events = true;
+            }
+            if ready.extra_readable {
+                self.state.borrow_mut().drain_maliit();
             }
             if ready.display_readable || ready.display_error {
                 let read_res = guard.read();
@@ -545,6 +550,7 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
                 }
             }
         } else {
+            self.state.borrow_mut().drain_maliit();
             let mut st = self.state.borrow_mut();
             self.event_queue.dispatch_pending(&mut *st).ok();
             if !st.events_sink.is_empty() || st.has_pending_redraws() {

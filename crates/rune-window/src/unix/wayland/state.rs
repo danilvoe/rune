@@ -51,6 +51,8 @@ use super::seat::{
 };
 use super::window::WaylandWindowState;
 use super::logical_to_physical_rounded;
+#[cfg(feature = "wayland-full")]
+use super::maliit::{MaliitBridge, MaliitCommand, MaliitTarget};
 
 /// User data for `xdg_activation_token_v1`.
 #[derive(Debug, Clone)]
@@ -112,6 +114,12 @@ pub(crate) struct WaylandState {
     pub(crate) pointer_gestures: Option<ZwpPointerGesturesV1>,
     #[cfg(feature = "wayland-full")]
     pub(crate) text_input_manager: Option<ZwpTextInputManagerV3>,
+    #[cfg(feature = "wayland-full")]
+    pub(crate) maliit: Option<MaliitBridge>,
+    #[cfg(feature = "wayland-full")]
+    pub(crate) maliit_target: Option<MaliitTarget>,
+    #[cfg(feature = "wayland-full")]
+    pub(crate) aurora: bool,
     pub(crate) xdg_activation: Option<XdgActivationV1>,
     #[cfg(feature = "wayland-full")]
     pub(crate) toplevel_icon_manager: Option<XdgToplevelIconManagerV1>,
@@ -157,6 +165,12 @@ impl WaylandState {
             pointer_gestures: None,
             #[cfg(feature = "wayland-full")]
             text_input_manager: None,
+            #[cfg(feature = "wayland-full")]
+            maliit: None,
+            #[cfg(feature = "wayland-full")]
+            maliit_target: None,
+            #[cfg(feature = "wayland-full")]
+            aurora: rune_core::env::running_on_aurora(),
             xdg_activation: None,
             #[cfg(feature = "wayland-full")]
             toplevel_icon_manager: None,
@@ -219,6 +233,10 @@ impl WaylandState {
             .iter()
             .filter_map(|(&id, flag)| flag.load(Ordering::Acquire).then_some(id))
             .collect();
+        #[cfg(feature = "wayland-full")]
+        let maliit_closed = closed_ids.iter().any(|id| {
+            self.maliit_target.as_ref().is_some_and(|target| target.window_id == *id)
+        });
         let mut removed = Vec::with_capacity(closed_ids.len());
         for id in closed_ids {
             self.closed_flags.remove(&id);
@@ -258,11 +276,22 @@ impl WaylandState {
                 removed.push(win);
             }
         }
+        #[cfg(feature = "wayland-full")]
+        if maliit_closed {
+            if let Some(bridge) = self.maliit.as_ref() {
+                bridge.send(MaliitCommand::Sync(None));
+            }
+            self.maliit_target = None;
+        }
         removed
     }
 
     /// Synchronizes dirty window cursor/IME changes onto live pointers and text-inputs.
     pub(crate) fn sync_dirty_window_state(&mut self, qh: &QueueHandle<Self>) {
+        #[cfg(feature = "wayland-full")]
+        let mut maliit_dirty = false;
+        #[cfg(feature = "wayland-full")]
+        let mut maliit_resets: Vec<WindowId> = Vec::new();
         let dirty_wins: Vec<(WindowId, Arc<Mutex<WaylandWindowState>>)> = self
             .windows
             .iter()
@@ -317,6 +346,13 @@ impl WaylandState {
                     st.scale_factor,
                 )
             };
+            #[cfg(feature = "wayland-full")]
+            if ime_config_dirty || ime_cursor_dirty || ime_reset_pending {
+                maliit_dirty = true;
+                if ime_reset_pending && ime_allowed {
+                    maliit_resets.push(wid);
+                }
+            }
             if cursor_dirty {
                 for seat in self.seats.values_mut() {
                     if let Some(ptr) = seat.pointer.as_mut() {
@@ -365,6 +401,95 @@ impl WaylandState {
                     }
                 }
             }
+        }
+        #[cfg(feature = "wayland-full")]
+        if maliit_dirty && self.text_input_manager.is_none() && self.aurora {
+            if self.maliit.is_none() {
+                self.maliit = MaliitBridge::start();
+            }
+            if let Some(bridge) = self.maliit.as_ref() {
+                let mut next = None;
+                for (&wid, win) in &self.windows {
+                    let st = win.lock().unwrap();
+                    if st.has_focus() && st.ime_allowed {
+                        next = Some(MaliitTarget {
+                            window_id: wid,
+                            purpose: st.ime_purpose,
+                            cursor: st
+                                .ime_cursor_area
+                                .map(|(pos, size)| (pos.x, pos.y, size.width, size.height)),
+                            reset: maliit_resets.contains(&wid),
+                        });
+                        break;
+                    }
+                }
+                let reset = next.as_ref().is_some_and(|target| target.reset);
+                let mut clean = next.clone();
+                if let Some(target) = clean.as_mut() {
+                    target.reset = false;
+                }
+                if reset || clean != self.maliit_target {
+                    bridge.send(MaliitCommand::Sync(next));
+                    self.maliit_target = clean;
+                }
+            }
+        }
+    }
+
+    /// Returns the pollable Maliit event descriptor, when the bridge is active.
+    #[cfg(feature = "wayland-full")]
+    pub(crate) fn maliit_poll_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.maliit.as_ref().map(MaliitBridge::poll_fd)
+    }
+
+    #[cfg(not(feature = "wayland-full"))]
+    pub(crate) fn maliit_poll_fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
+
+    /// Drains Maliit worker events into the window event queue.
+    #[cfg(not(feature = "wayland-full"))]
+    pub(crate) fn drain_maliit(&mut self) {}
+
+    #[cfg(feature = "wayland-full")]
+    pub(crate) fn drain_maliit(&mut self) {
+        let Some(bridge) = self.maliit.as_ref() else { return };
+        let mut events = Vec::new();
+        let alive = bridge.drain(&mut events);
+        let mut delivered = false;
+        for event in events {
+            let disabled = matches!(&event.event, WindowEvent::Ime(crate::event::Ime::Disabled));
+            let deliver = if let Some(win) = self.windows.get(&event.window_id) {
+                let st = win.lock().unwrap();
+                disabled || (st.has_focus() && st.ime_allowed)
+            } else {
+                false
+            };
+            if deliver {
+                if disabled {
+                    // The worker hid/deactivated the context (`imInitiatedHide`,
+                    // `activationLostEvent` or a link drop). Forget the last synced target so
+                    // the next dirty IME state re-sends the same target and re-shows/re-activates.
+                    self.maliit_target = None;
+                }
+                self.events_sink.push_window_event(event.event, event.window_id);
+                delivered = true;
+            }
+        }
+        if !alive {
+            self.maliit = None;
+            if let Some(target) = self.maliit_target.take()
+                && self.windows.contains_key(&target.window_id)
+            {
+                self.events_sink.push_window_event(
+                    WindowEvent::Ime(crate::event::Ime::Disabled),
+                    target.window_id,
+                );
+                delivered = true;
+            }
+        }
+        if delivered {
+            self.dispatched_events = true;
         }
     }
 

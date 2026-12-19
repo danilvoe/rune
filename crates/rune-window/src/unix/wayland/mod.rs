@@ -8,6 +8,8 @@ pub(crate) mod dispatch;
 pub(crate) mod event_loop;
 #[cfg(feature = "wayland-full")]
 pub(crate) mod icon;
+#[cfg(feature = "wayland-full")]
+pub(crate) mod maliit;
 pub(crate) mod output;
 pub(crate) mod seat;
 pub(crate) mod shm;

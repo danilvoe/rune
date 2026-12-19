@@ -20,7 +20,7 @@ wayland = ["wayland-core", "wayland-full"]
 wayland-core = ["dep:rune-wayland", "rune-wayland/wayland-core"]
 # Additive extended Wayland protocol support (implies `rune-wayland/wayland`). Enabled by `wayland`;
 # omit by selecting `wayland-core` alone for minimal Linux builds.
-wayland-full = ["dep:rune-wayland", "rune-wayland/wayland"]
+wayland-full = ["dep:rune-wayland", "rune-wayland/wayland", "dep:rune-dbus"]
 wayland-dlopen = ["wayland"]
 x11 = ["dep:rune-x11", "dep:rune-unix", "rune-xkb/x11"]
 web = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
@@ -34,6 +34,7 @@ rune-core = { workspace = true }
 libc = { workspace = true }
 rune-unix = { workspace = true, optional = true }
 rune-wayland = { workspace = true, optional = true }
+rune-dbus = { workspace = true, optional = true }
 rune-x11 = { workspace = true, optional = true }
 rune-xkb = { workspace = true }
 
