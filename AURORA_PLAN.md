@@ -20,13 +20,15 @@
   ветка создана и запушена в форк `danilvoe/rune` 2026-12-19). Коммиты
   ветки: `98b49f21` (wl_shell), `61754083` (F2/F3), `62276728` (AURORA_PLAN),
   `032693b8` (замечания ревью), `ce0e208a`, `be25c1fe`, `fffcd2ed`,
-  `884a8069` и последующие docs-коммиты (HEAD ветки — обновления плана/заметок).
+  `884a8069`, `79bcdb16` (F4: окно/масштаб/qt_surface_extension на Авроре)
+  и последующие docs-коммиты (HEAD ветки — обновления плана/заметок).
   `origin`
   перенастроен на `https://github.com/danilvoe/rune.git`; форк использует
   `opencode/aurora/Cargo.toml` и config-патч `packaging/aurora/build.sh`
-  (закреплена ревизия `ce0e208a5208ce1375e5fcc551b8bf42ffc414cd` ветки `aurora`).
-  Текущий прогресс: F1/F2/F3 закрыты (проверено host + Emulator x86_64);
-  открыты F4 (геометрия/масштаб), F5 (Maliit), F6 (armv7hl/aarch64 desktop,
+  (закреплена ревизия `79bcdb16ec95a662943826f2fd2ac5a7f7746d03` ветки `aurora`).
+  Текущий прогресс: F1–F4 закрыты в объёме host + Emulator x86_64 (F4:
+  геометрия/масштаб окна, qt_surface_extension, меню/ввод; clipboard —
+  частично, см. F4); открыты F5 (Maliit), F6 (armv7hl/aarch64 desktop,
   реальные триггеры NeedsGpu, Windows-тест, устройство), F7 (гигиена).
 - Назначение форка: платформенные/политические отличия Rune для ОС Аврора
   (оконный слой, CPU-политика деградации, при необходимости IME/платформа),
@@ -34,7 +36,7 @@
   `dev` → `avrora`. Все отличия фиксируются в
   `../opencode/AURORA_FORK.md`.
 - Кто использует: MVP-крейт `../opencode/aurora` (git-зависимость от форка
-  `https://github.com/danilvoe/rune.git`, ветка `aurora`, закреплённая ревизия `ce0e208a5208ce1375e5fcc551b8bf42ffc414cd`,
+  `https://github.com/danilvoe/rune.git`, ветка `aurora`, закреплённая ревизия `79bcdb16ec95a662943826f2fd2ac5a7f7746d03`,
   фичи `cpu-boot`, `text-full`, `embedded-sans`); реальный `opencode-desktop`
   через config-патч `[patch."https://github.com/anomalyco/rune"]` в
   `../opencode/packaging/aurora/build.sh` (x86_64, тот же форк/`rev`, без правки
@@ -167,6 +169,35 @@
   Устройство в сессии 2026-12-19 не проверялось; armv7hl-реальный desktop не
   собирался (packaging armv7hl пока MVP). Подробности —
   `../opencode/docs/aurora-desktop.md`, `../opencode/AURORA_HISTORY.md`.
+- **F4 (сделано 2026-12-19, Compiled + Tested host; Emulator x86_64; коммит
+  `79bcdb16`):** на эмуляторе AuroraOS-5.2.0.180 подтверждено probe-клиентом:
+  `wl_output` 720×1600 `scale=1`, `set_toplevel` без configure, а
+  `set_fullscreen`/`set_maximized` дают `configure(720,1600)`; `qt_extended_surface`
+  `update_generic_property("STATUSBAR_VISIBLE", QVariant(false) [0,0,0,1,0,0])`
+  скрывает системный статусбар, `set_content_orientation_mask(1)` принимается.
+  В форке: `rune-core::env::{aurora_os_release,running_on_aurora}` (общий
+  детект; `rune-host::window::cpu_first` делегирует), `rune-host`
+  `text_scale` на Linux для Авроры возвращает `2.0` без portal/GSettings
+  (`RUNE_TEXT_SCALE`/test overrides выше приоритетом), `rune-window` wl_shell
+  на Авроре ставит начальный размер окна по наибольшему `wl_output`
+  (transform/scale учтены, обычное окно остаётся `Toplevel`), а перед первым
+  `wl_surface.commit()` шлёт portrait-orientation и
+  `STATUSBAR_VISIBLE=false`. Новые тесты: `rune-window` 118 passed (включая 5
+  Aurora-тестов), `cargo test -p rune --lib platform::text_scale` 14 passed,
+  `window::cpu_first::tests` 27 passed, `scripts/file-size.sh` errors 0.
+  На эмуляторе (реальный `opencode-desktop`, новый RPM): окно занимает весь
+  экран 720×1600, UI 2× (layout 360×800 pt, узкая раскладка), статусбара-оверлея
+  нет; в WAYLAND_DEBUG — `set_toplevel`, `set_content_orientation_mask(1)`,
+  `update_generic_property("STATUSBAR_VISIBLE", array[6])`, буфер 720×1600;
+  тач доставляется (`wl_touch`), in-window меню открывается; запуск через
+  RuntimeManager и с иконки Home работает; `VmRSS` ≈ 144 892 кБ, 15 потоков,
+  Vulkan/EGL/GLES не загружены. Ограничения: на 360 pt третий текст кнопки в
+  диалоге «Сервер OpenCode не найден» выходит за край диалога (UI opencode, не
+  Rune); реальный copy/paste в UI не проверен (probe подтвердил `set_selection`
+  + запрос data source композитором, чтение требует фокуса); устройство
+  5.1.6/armv7hl/TrustPhone не проверялось; если композитор когда-то отдаст
+  `wl_output.scale>=2`, 2× text scale и scale окна перемножатся — пересмотреть.
+  Подробности — `../opencode/AURORA_HISTORY.md`, `../opencode/docs/aurora-desktop.md`.
 
 ## 2. Правила работы с форком (чтобы не ломать merge и desktop)
 
@@ -261,21 +292,32 @@
       (тесты независимы от ОС хоста). Windows-only `win32/handover_tests.rs`
       не компилировался/не запускался. Зафиксировано в
       `../opencode/AURORA_FORK.md`.
-- [ ] **F4. Пробелы `wl_shell`/окна:**
-      - размер/масштаб окна: в MVP окно 360×640 на QMP-кадре 360×800 заняло
-        ~180×320; на MVK-T2101 (экран 1200×2000) тап в точку (180,366) попал
-        в кнопку, т. е. окно в (0,0) с scale 1 и на устройстве выглядит
-        мелким — разобраться с scale/window geometry и `qt_surface_extension`
-        (ориентация/статусбар) на эмуляторе/устройстве;
-      - `xdg-popup`/transient/меню, `set_wayland_parent`, minimize, wm-state
-        на `wl_shell` не поддерживаются — нужны in-window fallback меню или
-        отдельные решения;
-      - `qt_surface_extension` generic properties (`STATUSBAR_VISIBLE`,
-        background) и content orientation не отправляются — проверить на
-        устройстве через `aurora-docs`/эксперимент, не добавлять вслепую;
-      - проверить ввод: `wl_seat` (клавиатура/мышь/тач) на эмуляторе/устройстве,
-        `libxkbcommon.so.0`; буфер обмена через `wl_data_device` (проверить
-        `rune-transfer` на Авроре).
+- [x] **F4. Окно/масштаб `wl_shell` на эмуляторе — сделано 2026-12-19
+      (Compiled + Tested host; Emulator x86_64; коммит `79bcdb16`).**
+      - размер/масштаб окна: `wl_output` на эмуляторе 720×1600 `scale=1`;
+        `set_toplevel` не шлёт configure, `set_fullscreen`/`set_maximized`
+        дают `configure(720,1600)`. В форке Aurora+wl_shell: начальный размер
+        окна = логический размер наибольшего `wl_output` (transform/scale
+        учтены), режим `Toplevel` для обычного окна сохранён; UI-масштаб 2×
+        через `rune-host` `text_scale` на Авроре (без portal/GSettings;
+        `RUNE_TEXT_SCALE` переопределяет). На эмуляторе реальный
+        `opencode-desktop` занимает весь экран 720×1600, layout 360×800 pt.
+      - меню/попапы: `xdg-popup`/transient на wl_shell нет; opencode рисует
+        меню/попапы in-window (`on_popup_menu`/`PopupHost` fallback) —
+        проверено на эмуляторе (меню «OpenCode/Файл/...» открывается).
+      - `qt_surface_extension`: на эмуляторе подтверждено
+        `update_generic_property("STATUSBAR_VISIBLE", QVariant(false))`
+        (скрывает overlay) и `set_content_orientation_mask(PortraitOrientation)`;
+        форк шлёт оба запроса перед первым commit. `BACKGROUND_VISIBLE` и
+        `set_window_flags` не отправляются (не проверялись).
+      - ввод/буфер: тач (`wl_touch`) и клавиатурный фокус (`wl_keyboard.enter`)
+        на эмуляторе работают; probe подтвердил `wl_data_device.set_selection`
+        и запрос data source композитором, но чтение буфера требует фокуса
+        клиента — copy/paste в UI opencode ещё не проверен.
+      - остаётся: проверка на устройстве 5.1.6/armv7hl/TrustPhone (другой
+        `theme_pixel_ratio`/высота статусбара), copy/paste в UI, возможный
+        overflow кнопок в узком диалоге opencode (не Rune), `wl_shell`
+        transient/вторые окна (сейчас все окна на Авроре во весь экран).
 - [ ] **F5. Maliit IME (экранная клавиатура).** `zwp_text_input_v3` на
       Авроре нет; нужен мост на D-Bus Maliit по образцу проверенного
       референса (`photocraft/docs/aurora-winit-port.md` §3.6/§11.1), с
@@ -359,3 +401,5 @@
 | 2026-12-19 | NeedsGpu-скан 367 сцен на эмуляторе до F2/F3: 0 `needs the GPU`/`panic`/`no GPU`, 0 марок `cpu_first.needs_gpu`/`degraded_paint`; базовый UI на CPU идёт без блокеров. | выполнено (Emulator x86_64) |
 | 2026-12-19 | Реальный `opencode-desktop` (x86_64) с этим форком (config-патч в `.aurora-build/`) собран, подписан, установлен и запущен на эмуляторе AuroraOS-5.2.0.180 (без `RUNE_CPU_FIRST`, без Vulkan/EGL/GLES, `VmRSS` ≈ 143 580 кБ, 17 потоков; с `Permissions=Internet` первый запуск — диалог разрешений, после «Разрешить» окно открылось). | проверено (Emulator x86_64); устройство не проверялось |
 | 2026-12-19 | MCP `aurora-docs` работал с перерывами, затем восстановился; для `.desktop` сверено и добавлено `Permissions=Internet`; доступ к файлам/`UserDirs` не заявлялся; локальный сервер/`opencode-cli` в пакет не входит (sidecar: `GET /api/plugin ... Operation not supported (os error 95)`). | сеть проверена; файлы/CLI — следующая задача для opencode-части (не форка) |
+| 2026-12-19 | F4: на эмуляторе 5.2.0.180 `wl_output` 720×1600 scale 1, `set_toplevel` без configure, `set_fullscreen`/`set_maximized` → configure 720×1600; `STATUSBAR_VISIBLE=false` (`[0,0,0,1,0,0]`) скрывает статусбар, `set_content_orientation_mask(1)` принимается; в форке Aurora+wl_shell окно получает размер монитора, 2× UI через `text_scale` (2.0, без portal/GSettings), portrait+`STATUSBAR_VISIBLE=false` перед первым commit. | сделано (Compiled + Tested host, коммит `79bcdb16`; проверено на эмуляторе x86_64); устройство/5.1.6 не проверялось |
+| 2026-12-19 | F4-ограничения: на layout 360 pt в live-диалоге opencode «Сервер OpenCode не найден» текст третьей кнопки выходит за край (UI opencode); copy/paste в UI не проверен; второй/дочерние окна на wl_shell тоже открываются во весь экран; если `wl_output.scale>=2`, 2× text scale и scale окна перемножатся. | зафиксировано; устройство и UI opencode — отдельно |
