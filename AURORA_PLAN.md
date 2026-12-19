@@ -22,7 +22,7 @@
   `032693b8` (замечания ревью) и docs-обновление ветки/форка. `origin`
   перенастроен на `https://github.com/danilvoe/rune.git`; форк использует
   `opencode/aurora/Cargo.toml` и config-патч `packaging/aurora/build.sh`
-  (закреплена ревизия HEAD ветки `aurora`).
+  (закреплена ревизия `ce0e208a5208ce1375e5fcc551b8bf42ffc414cd` ветки `aurora`).
 - Назначение форка: платформенные/политические отличия Rune для ОС Аврора
   (оконный слой, CPU-политика деградации, при необходимости IME/платформа),
   чтобы **не менять основной код opencode** и сохранять чистоту merge
@@ -187,14 +187,13 @@
 
 ## 3. Задачи (backlog)
 
-- [~] **F1. Закрепить форк (частично).** Локальные коммиты в `aurora/mvp`
-      сделаны 2026-12-19 (`98b49f21`, `61754083`); остаётся: опубликовать
-      отдельный публичный форк (не пушить в `anomalyco/rune`), получить
-      `rev`/URL; в `../opencode/aurora/Cargo.toml` заменить локальный path
-      `../../rune-aurora/crates/rune` на git-пин форка; в
-      `packaging/aurora/build.sh` заменить config-патч на git-пин форка
-      (только для аврорской сборки, не меняя пины `packages/desktop`);
-      обновить `AURORA_FORK.md`.
+- [x] **F1. Закрепить форк — выполнено 2026-12-19.** Форк
+      `https://github.com/danilvoe/rune.git`, ветка `aurora` (запушена; закреплённая
+      ревизия `ce0e208a5208ce1375e5fcc551b8bf42ffc414cd`). В `../opencode/aurora/Cargo.toml` локальный path
+      заменён на git-зависимость форка с `rev`; в
+      `packaging/aurora/build.sh` config-патч для `opencode-desktop`
+      ссылается на тот же форк/`rev` (пины `packages/desktop` не меняются);
+      `AURORA_FORK.md` обновлён.
 - [ ] **F2. Политика CPU-деградации эффектов — сделано 2026-12-19.**
       Сначала на полной сборке `opencode-desktop` на эмуляторе включить
       `RUNE_GPU_LOG=1`/смотреть марки `cpu_first.needs_gpu` и собрать
