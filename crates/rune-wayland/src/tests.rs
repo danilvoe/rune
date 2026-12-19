@@ -74,9 +74,9 @@ fn wl_argument_and_array_abi_layout() {
 #[test]
 fn all_static_wl_interface_tables_are_consistent() {
     #[cfg(feature = "wayland")]
-    assert_eq!(ALL_INTERFACES.len(), 93);
+    assert_eq!(ALL_INTERFACES.len(), 97);
     #[cfg(not(feature = "wayland"))]
-    assert_eq!(ALL_INTERFACES.len(), 38);
+    assert_eq!(ALL_INTERFACES.len(), 40);
     for iface in ALL_INTERFACES {
         let c: &WlInterface = iface.c_ptr;
         assert!(!c.name.is_null(), "null name for {}", iface.name);

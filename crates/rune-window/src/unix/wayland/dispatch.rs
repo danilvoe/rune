@@ -7,8 +7,18 @@ use rune_wayland::protocol::wl_callback::{self, WlCallback};
 use rune_wayland::protocol::wl_compositor::{self, WlCompositor};
 use rune_wayland::protocol::wl_region::{self, WlRegion};
 use rune_wayland::protocol::wl_shm::{self, WlShm};
+use rune_wayland::protocol::wl_shell::{self, WlShell};
+use rune_wayland::protocol::wl_shell_surface::{self, WlShellSurface};
 use rune_wayland::protocol::wl_shm_pool::{self, WlShmPool};
 use rune_wayland::protocol::wl_surface::{self, WlSurface};
+#[cfg(feature = "wayland-full")]
+use rune_wayland::qt::surface_extension::client::qt_extended_surface::{
+    self, QtExtendedSurface,
+};
+#[cfg(feature = "wayland-full")]
+use rune_wayland::qt::surface_extension::client::qt_surface_extension::{
+    self, QtSurfaceExtension,
+};
 use rune_wayland::{Connection, Dispatch, QueueHandle, WEnum};
 use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::{
     self, WpFractionalScaleManagerV1,
@@ -41,6 +51,99 @@ use super::state::{ActivationTokenData, WaylandState, WindowObjectData};
 use super::window::FrameCallbackData;
 use super::window::configure::{XdgDecorationMode, XdgWindowStates, parse_wm_capabilities};
 use super::{logical_to_physical_rounded, make_window_id};
+
+impl Dispatch<WlShell, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlShell,
+        _event: wl_shell::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlShellSurface, WindowObjectData> for WaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &WlShellSurface,
+        event: wl_shell_surface::Event,
+        data: &WindowObjectData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let window_id = data.0;
+        match event {
+            wl_shell_surface::Event::Ping { serial } => proxy.pong(serial),
+            wl_shell_surface::Event::Configure { width, height, .. } => {
+                let Some(win) = state.windows.get(&window_id) else {
+                    return;
+                };
+                let (resized, phys) = {
+                    let mut st = win.lock().unwrap();
+                    let size =
+                        (width > 0 && height > 0).then_some((width as u32, height as u32));
+                    let resized = st.apply_wl_shell_configure(size);
+                    let phys = logical_to_physical_rounded(st.size, st.scale_factor);
+                    (resized, phys)
+                };
+                if resized {
+                    state.events_sink.push_resized_coalesced(phys, window_id);
+                }
+                if let Some(flag) = state.redraw_flags.get(&window_id) {
+                    flag.store(true, Ordering::Release);
+                }
+                state.dispatched_events = true;
+            }
+            wl_shell_surface::Event::PopupDone => {}
+            _ => {}
+        }
+    }
+}
+
+#[cfg(feature = "wayland-full")]
+impl Dispatch<QtSurfaceExtension, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &QtSurfaceExtension,
+        _event: qt_surface_extension::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+#[cfg(feature = "wayland-full")]
+impl Dispatch<QtExtendedSurface, WindowObjectData> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &QtExtendedSurface,
+        event: qt_extended_surface::Event,
+        data: &WindowObjectData,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let window_id = data.0;
+        match event {
+            qt_extended_surface::Event::Close => {
+                state.events_sink.push_window_event(WindowEvent::CloseRequested, window_id);
+            }
+            qt_extended_surface::Event::OnscreenVisibility { visible } => {
+                let Some(win) = state.windows.get(&window_id) else {
+                    return;
+                };
+                let change = win.lock().unwrap().set_qt_visibility(visible);
+                if let Some(focused) = change {
+                    state.events_sink.push_window_event(WindowEvent::Focused(focused), window_id);
+                }
+            }
+            qt_extended_surface::Event::SetGenericProperty { .. } => {}
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<WlCompositor, ()> for WaylandState {
     fn event(

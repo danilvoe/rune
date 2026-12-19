@@ -9,7 +9,7 @@ pub(crate) use self::state::{
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use raw_window_handle::{
@@ -20,6 +20,7 @@ use rune_wayland::{Connection, Proxy};
 #[cfg(feature = "wayland-full")]
 use rune_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
 use rune_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
+use rune_wayland::protocol::wl_shell_surface;
 use rune_wayland::protocol::wl_surface::WlSurface;
 use rune_wayland::xdg::shell::client::xdg_toplevel::{ResizeEdge, XdgToplevel};
 
@@ -33,8 +34,8 @@ use crate::icon::Icon;
 use crate::monitor::{MonitorHandle, MonitorNativeId};
 use crate::unix::poll_loop::WakePipe;
 use crate::window::{
-    AsyncRequestSerial, CursorGrabMode, Fullscreen, ImePurpose, ResizeDirection, Theme,
-    UserAttentionType, WaylandWmState, WindowButtons, WindowId, WindowLevel,
+    CursorGrabMode, Fullscreen, ImePurpose, ResizeDirection, Theme, UserAttentionType,
+    WindowButtons, WindowId, WindowLevel,
 };
 
 use super::output::OutputInfo;
@@ -43,8 +44,6 @@ use super::{logical_to_physical_rounded, make_window_id};
 #[cfg(feature = "wayland-full")]
 use self::configure::position_within_surface;
 use self::configure::{XdgWindowStates, accept_requested_inner_size};
-
-static ACTIVATION_SERIAL: AtomicU64 = AtomicU64::new(1);
 
 /// Validates that `child` and `parent` belong to the exact same live `wl_display` connection
 /// and are distinct windows before marshalling `xdg_toplevel.set_parent`.
@@ -103,12 +102,13 @@ impl WaylandWindow {
         self.state.lock().unwrap().wl_surface.clone()
     }
 
-    pub(crate) fn wayland_toplevel(&self) -> XdgToplevel {
+    pub(crate) fn wayland_toplevel(&self) -> Option<XdgToplevel> {
         self.state.lock().unwrap().xdg_toplevel.clone()
     }
 
     pub(crate) fn has_server_decorations(&self) -> bool {
-        self.state.lock().unwrap().decoration.is_some()
+        let st = self.state.lock().unwrap();
+        st.xdg_toplevel.is_some() && st.decoration.is_some()
     }
 
     pub(crate) fn set_wayland_parent(&self, parent: Option<&WaylandWindow>) -> bool {
@@ -119,12 +119,19 @@ impl WaylandWindow {
                 if !can_set_wayland_parent(child_disp, self.window_id, parent_disp, p.window_id) {
                     return false;
                 }
-                Some(p.state.lock().unwrap().xdg_toplevel.clone())
+                let parent_toplevel = p.state.lock().unwrap().xdg_toplevel.clone();
+                if parent_toplevel.is_none() {
+                    return false;
+                }
+                parent_toplevel
             }
             None => None,
         };
         let guard = self.state.lock().unwrap();
-        guard.xdg_toplevel.set_parent(parent_toplevel.as_ref());
+        let Some(toplevel) = guard.xdg_toplevel.as_ref() else {
+            return false;
+        };
+        toplevel.set_parent(parent_toplevel.as_ref());
         self.conn.flush().ok();
         true
     }
@@ -262,7 +269,11 @@ impl WindowBackend for WaylandWindow {
     fn set_title(&self, title: &str) {
         let mut st = self.state.lock().unwrap();
         st.title = title.to_owned();
-        st.xdg_toplevel.set_title(st.title.clone());
+        if let Some(toplevel) = st.xdg_toplevel.as_ref() {
+            toplevel.set_title(st.title.clone());
+        } else if let Some(shell) = st.wl_shell_surface.as_ref() {
+            shell.set_title(st.title.clone());
+        }
         st.conn.flush().ok();
     }
 
@@ -310,8 +321,12 @@ impl WindowBackend for WaylandWindow {
     fn set_minimized(&self, minimized: bool) {
         if minimized {
             let st = self.state.lock().unwrap();
-            st.xdg_toplevel.set_minimized();
-            st.conn.flush().ok();
+            if let Some(toplevel) = st.xdg_toplevel.as_ref() {
+                toplevel.set_minimized();
+                st.conn.flush().ok();
+            } else if st.wl_shell_surface.is_some() {
+                crate::diag_log!(warn, "Wayland wl_shell cannot minimize a window");
+            }
         }
     }
 
@@ -320,25 +335,71 @@ impl WindowBackend for WaylandWindow {
     }
 
     fn set_maximized(&self, maximized: bool) {
-        let st = self.state.lock().unwrap();
-        if maximized {
-            st.xdg_toplevel.set_maximized();
-        } else {
-            st.xdg_toplevel.unset_maximized();
+        let mut st = self.state.lock().unwrap();
+        if let Some(toplevel) = st.xdg_toplevel.as_ref() {
+            if maximized {
+                toplevel.set_maximized();
+            } else {
+                toplevel.unset_maximized();
+            }
+            st.conn.flush().ok();
+        } else if let Some(shell) = st.wl_shell_surface.as_ref() {
+            if maximized {
+                shell.set_maximized(None);
+            } else {
+                shell.set_toplevel();
+            }
+            st.wl_maximized = maximized;
+            st.wl_fullscreen = false;
+            st.conn.flush().ok();
         }
-        st.conn.flush().ok();
     }
 
     fn is_maximized(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .last_configure
-            .is_some_and(|c| c.states.contains(XdgWindowStates::MAXIMIZED))
+        let st = self.state.lock().unwrap();
+        if st.xdg_toplevel.is_some() {
+            st.last_configure.is_some_and(|c| c.states.contains(XdgWindowStates::MAXIMIZED))
+        } else {
+            st.wl_maximized
+        }
     }
 
     fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
+        let Some(toplevel) = st.xdg_toplevel.clone() else {
+            let Some(shell) = st.wl_shell_surface.clone() else {
+                return;
+            };
+            let is_fullscreen = fullscreen.is_some();
+            match fullscreen {
+                Some(Fullscreen::Borderless(monitor)) => {
+                    let output = monitor.and_then(|m| {
+                        let MonitorNativeId::Wayland(id) = *m.native_id_info() else {
+                            return None;
+                        };
+                        self.monitors
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|o| o.global_name == id)
+                            .map(|o| o.wl_output.clone())
+                    });
+                    shell.set_fullscreen(
+                        wl_shell_surface::FullscreenMethod::Default,
+                        0,
+                        output.as_ref(),
+                    );
+                }
+                Some(Fullscreen::Exclusive(_)) => {
+                    shell.set_fullscreen(wl_shell_surface::FullscreenMethod::Default, 0, None);
+                }
+                None => shell.set_toplevel(),
+            }
+            st.wl_fullscreen = is_fullscreen;
+            st.wl_maximized = false;
+            st.conn.flush().ok();
+            return;
+        };
         match fullscreen {
             Some(Fullscreen::Borderless(monitor)) => {
                 let output = monitor.and_then(|m| {
@@ -352,23 +413,25 @@ impl WindowBackend for WaylandWindow {
                         .find(|o| o.global_name == id)
                         .map(|o| o.wl_output.clone())
                 });
-                st.xdg_toplevel.set_fullscreen(output.as_ref());
+                toplevel.set_fullscreen(output.as_ref());
             }
             Some(Fullscreen::Exclusive(_)) => {
-                st.xdg_toplevel.set_fullscreen(None);
+                toplevel.set_fullscreen(None);
             }
-            None => st.xdg_toplevel.unset_fullscreen(),
+            None => toplevel.unset_fullscreen(),
         }
         st.conn.flush().ok();
     }
 
     fn fullscreen(&self) -> Option<Fullscreen> {
-        let is_fs = self
-            .state
-            .lock()
-            .unwrap()
-            .last_configure
-            .is_some_and(|c| c.states.contains(XdgWindowStates::FULLSCREEN));
+        let is_fs = {
+            let st = self.state.lock().unwrap();
+            if st.xdg_toplevel.is_some() {
+                st.last_configure.is_some_and(|c| c.states.contains(XdgWindowStates::FULLSCREEN))
+            } else {
+                st.wl_fullscreen
+            }
+        };
         is_fs.then(|| Fullscreen::Borderless(self.current_monitor()))
     }
 
@@ -617,39 +680,65 @@ impl WindowBackend for WaylandWindow {
 
     fn drag_window(&self) -> Result<(), ExternalError> {
         let st = self.state.lock().unwrap();
-        st.with_interactive_serial(|seat, serial| {
-            st.xdg_toplevel._move(seat, serial);
-        });
+        if let Some(toplevel) = st.xdg_toplevel.as_ref() {
+            st.with_interactive_serial(|seat, serial| {
+                toplevel._move(seat, serial);
+            });
+        } else if let Some(shell) = st.wl_shell_surface.as_ref() {
+            st.with_interactive_serial(|seat, serial| {
+                shell._move(seat, serial);
+            });
+        }
         st.conn.flush().ok();
         Ok(())
     }
 
     fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
-        let edge = match direction {
-            ResizeDirection::East => ResizeEdge::Right,
-            ResizeDirection::North => ResizeEdge::Top,
-            ResizeDirection::NorthEast => ResizeEdge::TopRight,
-            ResizeDirection::NorthWest => ResizeEdge::TopLeft,
-            ResizeDirection::South => ResizeEdge::Bottom,
-            ResizeDirection::SouthEast => ResizeEdge::BottomRight,
-            ResizeDirection::SouthWest => ResizeEdge::BottomLeft,
-            ResizeDirection::West => ResizeEdge::Left,
-        };
         let st = self.state.lock().unwrap();
-        st.with_interactive_serial(|seat, serial| {
-            st.xdg_toplevel.resize(seat, serial, edge);
-        });
+        if let Some(toplevel) = st.xdg_toplevel.as_ref() {
+            let edge = match direction {
+                ResizeDirection::East => ResizeEdge::Right,
+                ResizeDirection::North => ResizeEdge::Top,
+                ResizeDirection::NorthEast => ResizeEdge::TopRight,
+                ResizeDirection::NorthWest => ResizeEdge::TopLeft,
+                ResizeDirection::South => ResizeEdge::Bottom,
+                ResizeDirection::SouthEast => ResizeEdge::BottomRight,
+                ResizeDirection::SouthWest => ResizeEdge::BottomLeft,
+                ResizeDirection::West => ResizeEdge::Left,
+            };
+            st.with_interactive_serial(|seat, serial| {
+                toplevel.resize(seat, serial, edge);
+            });
+        } else if let Some(shell) = st.wl_shell_surface.as_ref() {
+            let edge = match direction {
+                ResizeDirection::East => wl_shell_surface::Resize::Right,
+                ResizeDirection::North => wl_shell_surface::Resize::Top,
+                ResizeDirection::NorthEast => wl_shell_surface::Resize::TopRight,
+                ResizeDirection::NorthWest => wl_shell_surface::Resize::TopLeft,
+                ResizeDirection::South => wl_shell_surface::Resize::Bottom,
+                ResizeDirection::SouthEast => wl_shell_surface::Resize::BottomRight,
+                ResizeDirection::SouthWest => wl_shell_surface::Resize::BottomLeft,
+                ResizeDirection::West => wl_shell_surface::Resize::Left,
+            };
+            st.with_interactive_serial(|seat, serial| {
+                shell.resize(seat, serial, edge);
+            });
+        }
         st.conn.flush().ok();
         Ok(())
     }
 
     fn show_window_menu(&self, position: Position) {
         let st = self.state.lock().unwrap();
-        let pos = position.to_logical::<i32>(st.scale_factor);
-        st.with_interactive_serial(|seat, serial| {
-            st.xdg_toplevel.show_window_menu(seat, serial, pos.x, pos.y);
-        });
-        st.conn.flush().ok();
+        if let Some(toplevel) = st.xdg_toplevel.as_ref() {
+            let pos = position.to_logical::<i32>(st.scale_factor);
+            st.with_interactive_serial(|seat, serial| {
+                toplevel.show_window_menu(seat, serial, pos.x, pos.y);
+            });
+            st.conn.flush().ok();
+        } else if st.wl_shell_surface.is_some() {
+            crate::diag_log!(warn, "Wayland wl_shell has no window menu");
+        }
     }
 
     fn set_cursor_hittest(&self, hittest: bool) -> Result<(), ExternalError> {
@@ -682,68 +771,5 @@ impl WindowBackend for WaylandWindow {
 
     fn primary_monitor(&self) -> Option<MonitorHandle> {
         None
-    }
-}
-
-impl WaylandWindow {
-    pub(crate) fn request_activation_token(&self) -> Result<AsyncRequestSerial, NotSupportedError> {
-        let st = self.state.lock().unwrap();
-        let Some(act) = st.xdg_activation.as_ref() else {
-            return Err(NotSupportedError::with_reason("xdg_activation_v1 is not supported"));
-        };
-        let serial = AsyncRequestSerial::new(ACTIVATION_SERIAL.fetch_add(1, Ordering::Relaxed));
-        let token =
-            act.get_activation_token(&st.qh, ActivationTokenData::Request { window_id: self.window_id, serial });
-        token.set_surface(&st.wl_surface);
-        token.commit();
-        st.conn.flush().ok();
-        Ok(serial)
-    }
-
-    pub(crate) fn wayland_xdg_toplevel(&self) -> Option<NonNull<c_void>> {
-        let st = self.state.lock().unwrap();
-        NonNull::new(st.xdg_toplevel.id().as_ptr().cast())
-    }
-
-    pub(crate) fn wayland_xdg_surface(&self) -> Option<NonNull<c_void>> {
-        let st = self.state.lock().unwrap();
-        NonNull::new(st.xdg_surface.id().as_ptr().cast())
-    }
-
-    pub(crate) fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)> {
-        let st = self.state.lock().unwrap();
-        Some((0, 0, st.size.width, st.size.height))
-    }
-
-    pub(crate) fn wayland_content_corner_radius(&self) -> f32 {
-        self.state.lock().unwrap().effective_corner_radius()
-    }
-
-    pub(crate) fn wayland_set_content_corner_radius(&self, radius: f32) {
-        let mut st = self.state.lock().unwrap();
-        let radius = if radius.is_finite() && radius > 0.0 { radius } else { 0.0 };
-        if st.content_corner_radius != radius {
-            st.content_corner_radius = radius;
-            st.reload_opaque_region();
-            st.conn.flush().ok();
-        }
-    }
-
-    pub(crate) fn wayland_has_client_side_frame(&self) -> bool {
-        false
-    }
-
-    pub(crate) fn wayland_wm_state(&self) -> Option<WaylandWmState> {
-        let st = self.state.lock().unwrap();
-        let version = st.xdg_toplevel.version();
-        st.last_configure.map(|c| c.wm_state(version))
-    }
-
-    pub(crate) fn wayland_pointer_position(&self) -> Option<(f64, f64)> {
-        let pos = {
-            let st = self.state.lock().unwrap();
-            st.entered_pointers.last().map(|p| p.position)
-        }?;
-        (pos.x.is_finite() && pos.y.is_finite()).then_some((pos.x, pos.y))
     }
 }

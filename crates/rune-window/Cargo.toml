@@ -14,8 +14,9 @@ windows = ["dep:rune-win32"]
 # `pointer-constraints-unstable-v1`, `pointer-gestures-unstable-v1`, and
 # `relative-pointer-unstable-v1`). Implies `wayland-core` and `wayland-full`.
 wayland = ["wayland-core", "wayland-full"]
-# Minimal Wayland backend backed by `rune-wayland/wayland-core` (8 core desktop protocols / 38
-# interfaces); omits the 6 extended protocols gated behind `wayland-full`.
+# Minimal Wayland backend backed by `rune-wayland/wayland-core` (8 core desktop protocols / 40
+# interfaces, including legacy `wl_shell*`); omits the 6 extended protocols gated behind
+# `wayland-full`.
 wayland-core = ["dep:rune-wayland", "rune-wayland/wayland-core"]
 # Additive extended Wayland protocol support (implies `rune-wayland/wayland`). Enabled by `wayland`;
 # omit by selecting `wayland-core` alone for minimal Linux builds.

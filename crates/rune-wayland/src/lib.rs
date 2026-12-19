@@ -1,9 +1,9 @@
 //! Minimal first-party Wayland client runtime and offline-generated protocol bindings backed
 //! directly by `dlopen("libwayland-client.so.0")`.
 //!
-//! Enabling `wayland-core` compiles the client runtime and the 8 core desktop protocols (38
-//! interfaces); enabling `wayland` (which implies `wayland-core`) adds the remaining 22 extended
-//! protocols (55 interfaces, for 30 protocols / 93 interfaces total).
+//! Enabling `wayland-core` compiles the client runtime and the 8 core desktop protocols (40
+//! interfaces); enabling `wayland` (which implies `wayland-core`) adds the remaining 23 extended
+//! protocols (57 interfaces, for 31 protocols / 97 interfaces total).
 //!
 //! Replaces `wayland-client`, `wayland-backend`, `wayland-scanner`, `wayland-protocols*`,
 //! `wayland-sys`, `quick-xml`, `scoped-tls`, and `downcast-rs` while preserving genuine
@@ -59,14 +59,15 @@ pub use types::{
 };
 
 /// Re-exports matching `wayland_client::backend` / `wayland_backend::client`.
-/// Core Wayland protocol (`wayland.xml`, excluding legacy `wl_shell*`).
+/// Core Wayland protocol (`wayland.xml`, including legacy `wl_shell*` for compositors without
+/// `xdg_wm_base`).
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm")), any(feature = "wayland", feature = "wayland-core")))]
 pub mod protocol {
     pub use super::proto::all::{
         wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
         wl_data_offer, wl_data_source, wl_display, wl_fixes, wl_keyboard, wl_output, wl_pointer,
-        wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
-        wl_surface, wl_touch,
+        wl_region, wl_registry, wl_seat, wl_shell, wl_shell_surface, wl_shm, wl_shm_pool,
+        wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
     };
 }
 
@@ -350,6 +351,16 @@ pub mod plasma {
             pub use crate::proto::all::{
                 org_kde_kwin_blur, org_kde_kwin_blur_manager,
             };
+        }
+    }
+}
+
+/// Qt Wayland surface extension (`surface-extension.xml`; requires `wayland`).
+#[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm")), feature = "wayland"))]
+pub mod qt {
+    pub mod surface_extension {
+        pub mod client {
+            pub use crate::proto::all::{qt_extended_surface, qt_surface_extension};
         }
     }
 }

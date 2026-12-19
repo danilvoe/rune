@@ -1,5 +1,10 @@
-//! Wayland window handle (`wl_surface` + `xdg_surface` + `xdg_toplevel`) and [`PlatformWindow`].
+//! Wayland window handle (`wl_surface` + either `xdg_surface`/`xdg_toplevel` or the additive
+//! `wl_shell_surface` fallback for compositors without `xdg_wm_base`) and [`PlatformWindow`].
 
+
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_wayland::backend::ObjectId;
 use rune_wayland::protocol::wl_callback::WlCallback;
@@ -9,7 +14,10 @@ use rune_wayland::protocol::wl_pointer::WlPointer;
 use rune_wayland::protocol::wl_seat::WlSeat;
 #[cfg(feature = "wayland-full")]
 use rune_wayland::protocol::wl_shm::WlShm;
+use rune_wayland::protocol::wl_shell_surface::WlShellSurface;
 use rune_wayland::protocol::wl_surface::WlSurface;
+#[cfg(feature = "wayland-full")]
+use rune_wayland::qt::surface_extension::client::qt_extended_surface::QtExtendedSurface;
 use rune_wayland::{Connection, Proxy, QueueHandle};
 use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 #[cfg(feature = "wayland-full")]
@@ -30,15 +38,19 @@ use rune_wayland::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::
 
 use crate::cursor::Cursor;
 use crate::dpi::{LogicalPosition, LogicalSize};
+use crate::event_loop::NotSupportedError;
 #[cfg(feature = "wayland-full")]
 use crate::icon::Icon;
 #[cfg(feature = "wayland-full")]
 use crate::window::{CursorGrabMode, ImePurpose};
-use crate::window::{Theme, WindowButtons, WindowId};
+use crate::window::{AsyncRequestSerial, Theme, WaylandWmState, WindowButtons, WindowId};
 
 #[cfg(feature = "wayland-full")]
 use super::super::icon::ToplevelIcon;
-use super::super::state::WaylandState;
+use super::super::state::{ActivationTokenData, WaylandState};
+use super::WaylandWindow;
+
+static ACTIVATION_SERIAL: AtomicU64 = AtomicU64::new(1);
 
 use super::configure::{
     ActiveTouches, ConfigureOutcome, ConfirmedConfigure, PendingConfigure, XdgDecorationMode,
@@ -145,8 +157,14 @@ pub(crate) struct WaylandWindowState {
     #[cfg(feature = "wayland-full")]
     pub(crate) shm: Option<WlShm>,
     pub(crate) wl_surface: WlSurface,
-    pub(crate) xdg_surface: XdgSurface,
-    pub(crate) xdg_toplevel: XdgToplevel,
+    pub(crate) xdg_surface: Option<XdgSurface>,
+    pub(crate) xdg_toplevel: Option<XdgToplevel>,
+    pub(crate) wl_shell_surface: Option<WlShellSurface>,
+    #[cfg(feature = "wayland-full")]
+    pub(crate) qt_extended_surface: Option<QtExtendedSurface>,
+    pub(crate) qt_visibility: Option<(i32, bool)>,
+    pub(crate) wl_maximized: bool,
+    pub(crate) wl_fullscreen: bool,
     pub(crate) decoration: Option<ZxdgToplevelDecorationV1>,
     pub(crate) fractional_scale: Option<WpFractionalScaleV1>,
     pub(crate) viewport: Option<WpViewport>,
@@ -254,7 +272,46 @@ impl WaylandWindowState {
     }
 
     pub(crate) fn has_focus(&self) -> bool {
-        !self.focused_seats.is_empty()
+        !self.focused_seats.is_empty() || self.qt_visibility.is_some_and(|(_, focused)| focused)
+    }
+
+    /// Updates the `qt_extended_surface.onscreen_visibility` state and returns `Some(true)` when
+    /// effective focus was gained or `Some(false)` when it was lost (including entered-pointer
+    /// cursor resync flagging), or `None` when effective focus did not change.
+    #[cfg_attr(not(feature = "wayland-full"), allow(dead_code))]
+    pub(crate) fn set_qt_visibility(&mut self, visibility: i32) -> Option<bool> {
+        let focused = matches!(visibility, 1 | 2 | 4 | 5);
+        let was_focused = self.has_focus();
+        self.qt_visibility = Some((visibility, focused));
+        let now_focused = self.has_focus();
+        if was_focused == now_focused {
+            return None;
+        }
+        if !now_focused {
+            for p in &mut self.entered_pointers {
+                p.needs_cursor_resync = true;
+            }
+        }
+        Some(now_focused)
+    }
+
+    /// Applies a `wl_shell_surface.configure` surface-local size. Non-positive dimensions are
+    /// ignored; returns whether the logical size changed.
+    pub(crate) fn apply_wl_shell_configure(&mut self, size: Option<(u32, u32)>) -> bool {
+        let Some((width, height)) = size else {
+            return false;
+        };
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let next = LogicalSize::new(width, height);
+        let changed = self.size != next;
+        self.size = next;
+        self.floating_size = next;
+        self.apply_window_geometry();
+        self.apply_viewport();
+        self.reload_opaque_region();
+        changed
     }
 
     pub(crate) fn add_seat_focus(&mut self, seat: ObjectId) -> bool {
@@ -402,21 +459,27 @@ impl WaylandWindowState {
         prev: Option<XdgSizeConstraints>,
     ) -> (XdgSizeConstraints, bool) {
         let next = self.resolved_size_constraints();
+        let Some(toplevel) = self.xdg_toplevel.as_ref() else {
+            return (next, false);
+        };
         let (ops, count) = plan_xdg_size_constraint_ops(prev, next);
         for &op in &ops[..count] {
             match op {
-                XdgSizeConstraintOp::Min(w, h) => self.xdg_toplevel.set_min_size(w, h),
-                XdgSizeConstraintOp::Max(w, h) => self.xdg_toplevel.set_max_size(w, h),
+                XdgSizeConstraintOp::Min(w, h) => toplevel.set_min_size(w, h),
+                XdgSizeConstraintOp::Max(w, h) => toplevel.set_max_size(w, h),
             }
         }
         (next, count > 0)
     }
 
     pub(crate) fn apply_window_geometry(&self) {
+        let Some(xdg_surface) = self.xdg_surface.as_ref() else {
+            return;
+        };
         let w = clamp_u32_to_xdg_i32(self.size.width);
         let h = clamp_u32_to_xdg_i32(self.size.height);
         if let Some((x, y, w, h)) = xdg_window_geometry(self.initial_configure_done, 0, 0, w, h) {
-            self.xdg_surface.set_window_geometry(x, y, w, h);
+            xdg_surface.set_window_geometry(x, y, w, h);
         }
     }
 
@@ -432,9 +495,16 @@ impl WaylandWindowState {
     }
 
     pub(crate) fn apply_configure(&mut self) -> ConfigureOutcome {
+        let Some(toplevel) = self.xdg_toplevel.as_ref() else {
+            return ConfigureOutcome {
+                resized: false,
+                occluded: None,
+                resync_size_constraints: false,
+            };
+        };
         let incoming_size = self.pending_configure.new_size;
         let (next, target_size, outcome) = commit_pending_configure(
-            self.xdg_toplevel.version(),
+            toplevel.version(),
             &mut self.pending_configure,
             self.last_configure,
             self.resizable,
@@ -461,7 +531,11 @@ impl WaylandWindowState {
 
     #[cfg(feature = "wayland-full")]
     pub(crate) fn set_window_icon(&mut self, icon: Option<Icon>) {
-        let (Some(manager), Some(shm)) = (self.icon_manager.as_ref(), self.shm.as_ref()) else {
+        let (Some(manager), Some(shm), Some(toplevel)) = (
+            self.icon_manager.as_ref(),
+            self.shm.as_ref(),
+            self.xdg_toplevel.as_ref(),
+        ) else {
             return;
         };
         let (toplevel_icon, xdg_icon) = match icon {
@@ -478,7 +552,7 @@ impl WaylandWindowState {
             },
             None => (None, None),
         };
-        manager.set_icon(&self.xdg_toplevel, xdg_icon.as_ref());
+        manager.set_icon(toplevel, xdg_icon.as_ref());
         self.toplevel_icon = toplevel_icon;
         if let Some(xdg) = xdg_icon {
             xdg.destroy();
@@ -507,10 +581,86 @@ impl WaylandWindowState {
         #[cfg(feature = "wayland-full")]
         {
             self.toplevel_icon = None;
+            if let Some(qt) = self.qt_extended_surface.take() {
+                self.conn.backend().destroy_object(&qt.id()).ok();
+            }
         }
-        self.xdg_toplevel.destroy();
-        self.xdg_surface.destroy();
+        if let Some(shell) = self.wl_shell_surface.take() {
+            self.conn.backend().destroy_object(&shell.id()).ok();
+        }
+        if let Some(toplevel) = self.xdg_toplevel.take() {
+            toplevel.destroy();
+        }
+        if let Some(surface) = self.xdg_surface.take() {
+            surface.destroy();
+        }
         self.wl_surface.destroy();
         self.conn.flush().ok();
+    }
+}
+
+impl WaylandWindow {
+    pub(crate) fn request_activation_token(&self) -> Result<AsyncRequestSerial, NotSupportedError> {
+        let st = self.state.lock().unwrap();
+        let Some(act) = st.xdg_activation.as_ref() else {
+            return Err(NotSupportedError::with_reason("xdg_activation_v1 is not supported"));
+        };
+        let serial = AsyncRequestSerial::new(ACTIVATION_SERIAL.fetch_add(1, Ordering::Relaxed));
+        let token =
+            act.get_activation_token(&st.qh, ActivationTokenData::Request { window_id: self.window_id, serial });
+        token.set_surface(&st.wl_surface);
+        token.commit();
+        st.conn.flush().ok();
+        Ok(serial)
+    }
+
+    pub(crate) fn wayland_xdg_toplevel(&self) -> Option<NonNull<c_void>> {
+        let st = self.state.lock().unwrap();
+        let toplevel = st.xdg_toplevel.as_ref()?;
+        NonNull::new(toplevel.id().as_ptr().cast())
+    }
+
+    pub(crate) fn wayland_xdg_surface(&self) -> Option<NonNull<c_void>> {
+        let st = self.state.lock().unwrap();
+        let xdg_surface = st.xdg_surface.as_ref()?;
+        NonNull::new(xdg_surface.id().as_ptr().cast())
+    }
+
+    pub(crate) fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)> {
+        let st = self.state.lock().unwrap();
+        Some((0, 0, st.size.width, st.size.height))
+    }
+
+    pub(crate) fn wayland_content_corner_radius(&self) -> f32 {
+        self.state.lock().unwrap().effective_corner_radius()
+    }
+
+    pub(crate) fn wayland_set_content_corner_radius(&self, radius: f32) {
+        let mut st = self.state.lock().unwrap();
+        let radius = if radius.is_finite() && radius > 0.0 { radius } else { 0.0 };
+        if st.content_corner_radius != radius {
+            st.content_corner_radius = radius;
+            st.reload_opaque_region();
+            st.conn.flush().ok();
+        }
+    }
+
+    pub(crate) fn wayland_has_client_side_frame(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn wayland_wm_state(&self) -> Option<WaylandWmState> {
+        let st = self.state.lock().unwrap();
+        let toplevel = st.xdg_toplevel.as_ref()?;
+        let version = toplevel.version();
+        st.last_configure.map(|c| c.wm_state(version))
+    }
+
+    pub(crate) fn wayland_pointer_position(&self) -> Option<(f64, f64)> {
+        let pos = {
+            let st = self.state.lock().unwrap();
+            st.entered_pointers.last().map(|p| p.position)
+        }?;
+        (pos.x.is_finite() && pos.y.is_finite()).then_some((pos.x, pos.y))
     }
 }

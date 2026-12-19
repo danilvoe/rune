@@ -303,8 +303,8 @@ fn wayland_frame_callback_paces_redraws_and_recovers_on_unsuspend_and_close() {
         let flag = st.redraw_flags.get(&window_id).expect("redraw flag").clone();
         (
             win.wl_surface.id().protocol_id(),
-            win.xdg_surface.id().protocol_id(),
-            win.xdg_toplevel.id().protocol_id(),
+            win.xdg_surface.as_ref().expect("xdg_surface").id().protocol_id(),
+            win.xdg_toplevel.as_ref().expect("xdg_toplevel").id().protocol_id(),
             ptr_id,
             flag,
         )

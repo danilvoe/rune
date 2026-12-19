@@ -7,14 +7,18 @@ description = "Minimal first-party Wayland client runtime and offline-generated 
 
 [features]
 default = ["wayland"]
-# Full first-party Wayland client runtime and all 30 offline-generated protocol bindings
-# (93 interfaces) over `dlopen("libwayland-client.so.0")` (zero external protocol crates).
-# Implies `wayland-core` plus the 22 extended protocols (55 interfaces).
+# Full first-party Wayland client runtime and all 31 offline-generated protocol bindings
+# (97 interfaces: 8 core desktop protocols / 40 interfaces in `wayland-core`, plus 23 extended
+# protocols / 57 interfaces in `wayland`, including legacy `wl_shell` and Qt
+# `qt_surface_extension` for compositors without `xdg_wm_base`) over
+# `dlopen("libwayland-client.so.0")` (zero external protocol crates).
+# Implies `wayland-core` plus the 23 extended protocols (57 interfaces).
 wayland = ["wayland-core"]
-# First-party Wayland client runtime and the 8 core desktop protocol bindings (38 interfaces:
-# `wayland`, `xdg-shell`, `xdg-activation-v1`, `xdg-decoration-unstable-v1`,
-# `xdg-output-unstable-v1`, `viewporter`, `cursor-shape-v1`, `fractional-scale-v1`) over
-# `dlopen("libwayland-client.so.0")` without the 22 extended protocols gated behind `wayland`.
+# First-party Wayland client runtime and the 8 core desktop protocol bindings (40 interfaces:
+# `wayland` incl. legacy `wl_shell*`, `xdg-shell`, `xdg-activation-v1`,
+# `xdg-decoration-unstable-v1`, `xdg-output-unstable-v1`, `viewporter`, `cursor-shape-v1`,
+# `fractional-scale-v1`) over `dlopen("libwayland-client.so.0")` without the 23 extended
+# protocols gated behind `wayland`.
 wayland-core = []
 
 [target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm"))))'.dependencies]

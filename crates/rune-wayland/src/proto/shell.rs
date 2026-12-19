@@ -268,3 +268,86 @@ pub mod xdg_popup {
         pub fn reposition(&self, positioner: &all::xdg_positioner::XdgPositioner, token: u32) { self.inner.send(2, &[SendArg::Object(Some(&positioner.inner.id)), SendArg::Uint(token)]); }
     }
 }
+
+pub mod wl_shell {
+    use super::*;
+    pub const REQ_GET_SHELL_SURFACE_OPCODE: u16 = 0; pub const REQ_GET_SHELL_SURFACE_SINCE: u32 = 1;
+    wl_enum!(Error { Role = 0x0 });
+    static WL_SHELL_REQ_GET_SHELL_SURFACE_TYPES: SyncSlice<[*const WlInterface; 2]> = SyncSlice([&all::wl_shell_surface::WL_SHELL_SURFACE_C_INTERFACE, &all::wl_surface::WL_SURFACE_C_INTERFACE]);
+    static WL_SHELL_REQS: SyncSlice<[WlMessage; 1]> = SyncSlice([WlMessage { name: c"get_shell_surface".as_ptr(), signature: c"no".as_ptr(), types: WL_SHELL_REQ_GET_SHELL_SURFACE_TYPES.0.as_ptr() }]);
+    static WL_SHELL_REQ_DESCS: [MessageDesc; 1] = [MessageDesc { name: "get_shell_surface", signature: &[ArgType::NewId, ArgType::Object(false)], is_destructor: false, child_interface: Some(&all::wl_shell_surface::WL_SHELL_SURFACE_DESC), arg_interfaces: &[&all::wl_surface::WL_SURFACE_DESC] }];
+    pub static WL_SHELL_C_INTERFACE: WlInterface = WlInterface { name: c"wl_shell".as_ptr(), version: 1, method_count: 1, methods: WL_SHELL_REQS.0.as_ptr(), event_count: 0, events: ptr::null() };
+    pub static WL_SHELL_DESC: Interface = Interface { name: "wl_shell", version: 1, requests: &WL_SHELL_REQ_DESCS, events: &[], c_ptr: &WL_SHELL_C_INTERFACE };
+    #[derive(Debug)] #[non_exhaustive] pub enum Event {}
+    fn parse_event_impl(_: &Connection, msg: RawMessage, _: Option<Arc<dyn ObjectData>>) -> Result<(WlShell, Event), DispatchError> { Err(bad_message::<WlShell>(&msg)) }
+    wl_proxy_struct!(WlShell, WL_SHELL_DESC);
+    impl WlShell {
+        pub fn get_shell_surface<U: Send + Sync + 'static, D: Dispatch<all::wl_shell_surface::WlShellSurface, U> + 'static>(&self, surface: &all::wl_surface::WlSurface, qh: &QueueHandle<D>, udata: U) -> all::wl_shell_surface::WlShellSurface { self.inner.send_ctor(0, &[SendArg::NewId, SendArg::Object(Some(&surface.inner.id))], qh.make_data::<all::wl_shell_surface::WlShellSurface, U>(udata), None) }
+    }
+}
+
+pub mod wl_shell_surface {
+    use super::*;
+    pub const REQ_PONG_OPCODE: u16 = 0; pub const REQ_PONG_SINCE: u32 = 1;
+    pub const REQ_MOVE_OPCODE: u16 = 1; pub const REQ_MOVE_SINCE: u32 = 1;
+    pub const REQ_RESIZE_OPCODE: u16 = 2; pub const REQ_RESIZE_SINCE: u32 = 1;
+    pub const REQ_SET_TOPLEVEL_OPCODE: u16 = 3; pub const REQ_SET_TOPLEVEL_SINCE: u32 = 1;
+    pub const REQ_SET_TRANSIENT_OPCODE: u16 = 4; pub const REQ_SET_TRANSIENT_SINCE: u32 = 1;
+    pub const REQ_SET_FULLSCREEN_OPCODE: u16 = 5; pub const REQ_SET_FULLSCREEN_SINCE: u32 = 1;
+    pub const REQ_SET_POPUP_OPCODE: u16 = 6; pub const REQ_SET_POPUP_SINCE: u32 = 1;
+    pub const REQ_SET_MAXIMIZED_OPCODE: u16 = 7; pub const REQ_SET_MAXIMIZED_SINCE: u32 = 1;
+    pub const REQ_SET_TITLE_OPCODE: u16 = 8; pub const REQ_SET_TITLE_SINCE: u32 = 1;
+    pub const REQ_SET_CLASS_OPCODE: u16 = 9; pub const REQ_SET_CLASS_SINCE: u32 = 1;
+    pub const EVT_PING_OPCODE: u16 = 0; pub const EVT_PING_SINCE: u32 = 1;
+    pub const EVT_CONFIGURE_OPCODE: u16 = 1; pub const EVT_CONFIGURE_SINCE: u32 = 1;
+    pub const EVT_POPUP_DONE_OPCODE: u16 = 2; pub const EVT_POPUP_DONE_SINCE: u32 = 1;
+    wl_bits!(Resize {
+        None = 0x0, Top = 0x1, Bottom = 0x2, Left = 0x4,
+        TopLeft = 0x5, BottomLeft = 0x6, Right = 0x8, TopRight = 0x9,
+        BottomRight = 0xa,
+    });
+    wl_bits!(Transient { Inactive = 0x1 });
+    wl_enum!(FullscreenMethod { Default = 0x0, Scale = 0x1, Driver = 0x2, Fill = 0x3 });
+    static WL_SHELL_SURFACE_REQ_MOVE_TYPES: SyncSlice<[*const WlInterface; 2]> = SyncSlice([&all::wl_seat::WL_SEAT_C_INTERFACE, ptr::null()]);
+    static WL_SHELL_SURFACE_REQ_RESIZE_TYPES: SyncSlice<[*const WlInterface; 3]> = SyncSlice([&all::wl_seat::WL_SEAT_C_INTERFACE, ptr::null(), ptr::null()]);
+    static WL_SHELL_SURFACE_REQ_SET_TRANSIENT_TYPES: SyncSlice<[*const WlInterface; 4]> = SyncSlice([&all::wl_surface::WL_SURFACE_C_INTERFACE, ptr::null(), ptr::null(), ptr::null()]);
+    static WL_SHELL_SURFACE_REQ_SET_FULLSCREEN_TYPES: SyncSlice<[*const WlInterface; 3]> = SyncSlice([ptr::null(), ptr::null(), &all::wl_output::WL_OUTPUT_C_INTERFACE]);
+    static WL_SHELL_SURFACE_REQ_SET_POPUP_TYPES: SyncSlice<[*const WlInterface; 6]> = SyncSlice([&all::wl_seat::WL_SEAT_C_INTERFACE, ptr::null(), &all::wl_surface::WL_SURFACE_C_INTERFACE, ptr::null(), ptr::null(), ptr::null()]);
+    static WL_SHELL_SURFACE_REQ_SET_MAXIMIZED_TYPES: SyncSlice<[*const WlInterface; 1]> = SyncSlice([&all::wl_output::WL_OUTPUT_C_INTERFACE]);
+    static WL_SHELL_SURFACE_REQS: SyncSlice<[WlMessage; 10]> = SyncSlice([WlMessage { name: c"pong".as_ptr(), signature: c"u".as_ptr(), types: ffi::TYPES_NULL.0.as_ptr() }, WlMessage { name: c"move".as_ptr(), signature: c"ou".as_ptr(), types: WL_SHELL_SURFACE_REQ_MOVE_TYPES.0.as_ptr() }, WlMessage { name: c"resize".as_ptr(), signature: c"ouu".as_ptr(), types: WL_SHELL_SURFACE_REQ_RESIZE_TYPES.0.as_ptr() }, WlMessage { name: c"set_toplevel".as_ptr(), signature: c"".as_ptr(), types: ffi::TYPES_NULL.0.as_ptr() }, WlMessage { name: c"set_transient".as_ptr(), signature: c"oiiu".as_ptr(), types: WL_SHELL_SURFACE_REQ_SET_TRANSIENT_TYPES.0.as_ptr() }, WlMessage { name: c"set_fullscreen".as_ptr(), signature: c"uu?o".as_ptr(), types: WL_SHELL_SURFACE_REQ_SET_FULLSCREEN_TYPES.0.as_ptr() }, WlMessage { name: c"set_popup".as_ptr(), signature: c"ouoiiu".as_ptr(), types: WL_SHELL_SURFACE_REQ_SET_POPUP_TYPES.0.as_ptr() }, WlMessage { name: c"set_maximized".as_ptr(), signature: c"?o".as_ptr(), types: WL_SHELL_SURFACE_REQ_SET_MAXIMIZED_TYPES.0.as_ptr() }, WlMessage { name: c"set_title".as_ptr(), signature: c"s".as_ptr(), types: ffi::TYPES_NULL.0.as_ptr() }, WlMessage { name: c"set_class".as_ptr(), signature: c"s".as_ptr(), types: ffi::TYPES_NULL.0.as_ptr() }]);
+    static WL_SHELL_SURFACE_REQ_DESCS: [MessageDesc; 10] = [MessageDesc { name: "pong", signature: &[ArgType::Uint], is_destructor: false, child_interface: None, arg_interfaces: &[] }, MessageDesc { name: "move", signature: &[ArgType::Object(false), ArgType::Uint], is_destructor: false, child_interface: None, arg_interfaces: &[&all::wl_seat::WL_SEAT_DESC] }, MessageDesc { name: "resize", signature: &[ArgType::Object(false), ArgType::Uint, ArgType::Uint], is_destructor: false, child_interface: None, arg_interfaces: &[&all::wl_seat::WL_SEAT_DESC] }, MessageDesc { name: "set_toplevel", signature: &[], is_destructor: false, child_interface: None, arg_interfaces: &[] }, MessageDesc { name: "set_transient", signature: &[ArgType::Object(false), ArgType::Int, ArgType::Int, ArgType::Uint], is_destructor: false, child_interface: None, arg_interfaces: &[&all::wl_surface::WL_SURFACE_DESC] }, MessageDesc { name: "set_fullscreen", signature: &[ArgType::Uint, ArgType::Uint, ArgType::Object(true)], is_destructor: false, child_interface: None, arg_interfaces: &[&all::wl_output::WL_OUTPUT_DESC] }, MessageDesc { name: "set_popup", signature: &[ArgType::Object(false), ArgType::Uint, ArgType::Object(false), ArgType::Int, ArgType::Int, ArgType::Uint], is_destructor: false, child_interface: None, arg_interfaces: &[&all::wl_seat::WL_SEAT_DESC, &all::wl_surface::WL_SURFACE_DESC] }, MessageDesc { name: "set_maximized", signature: &[ArgType::Object(true)], is_destructor: false, child_interface: None, arg_interfaces: &[&all::wl_output::WL_OUTPUT_DESC] }, MessageDesc { name: "set_title", signature: &[ArgType::Str(false)], is_destructor: false, child_interface: None, arg_interfaces: &[] }, MessageDesc { name: "set_class", signature: &[ArgType::Str(false)], is_destructor: false, child_interface: None, arg_interfaces: &[] }];
+    static WL_SHELL_SURFACE_EVTS: SyncSlice<[WlMessage; 3]> = SyncSlice([WlMessage { name: c"ping".as_ptr(), signature: c"u".as_ptr(), types: ffi::TYPES_NULL.0.as_ptr() }, WlMessage { name: c"configure".as_ptr(), signature: c"uii".as_ptr(), types: ffi::TYPES_NULL.0.as_ptr() }, WlMessage { name: c"popup_done".as_ptr(), signature: c"".as_ptr(), types: ffi::TYPES_NULL.0.as_ptr() }]);
+    static WL_SHELL_SURFACE_EVT_DESCS: [MessageDesc; 3] = [MessageDesc { name: "ping", signature: &[ArgType::Uint], is_destructor: false, child_interface: None, arg_interfaces: &[] }, MessageDesc { name: "configure", signature: &[ArgType::Uint, ArgType::Int, ArgType::Int], is_destructor: false, child_interface: None, arg_interfaces: &[] }, MessageDesc { name: "popup_done", signature: &[], is_destructor: false, child_interface: None, arg_interfaces: &[] }];
+    pub static WL_SHELL_SURFACE_C_INTERFACE: WlInterface = WlInterface { name: c"wl_shell_surface".as_ptr(), version: 1, method_count: 10, methods: WL_SHELL_SURFACE_REQS.0.as_ptr(), event_count: 3, events: WL_SHELL_SURFACE_EVTS.0.as_ptr() };
+    pub static WL_SHELL_SURFACE_DESC: Interface = Interface { name: "wl_shell_surface", version: 1, requests: &WL_SHELL_SURFACE_REQ_DESCS, events: &WL_SHELL_SURFACE_EVT_DESCS, c_ptr: &WL_SHELL_SURFACE_C_INTERFACE };
+    #[derive(Debug)] #[non_exhaustive] pub enum Event {
+        Ping { serial: u32 },
+        Configure { edges: WEnum<Resize>, width: i32, height: i32 },
+        PopupDone,
+    }
+    fn parse_event_impl(conn: &Connection, msg: RawMessage, sdata: Option<Arc<dyn ObjectData>>) -> Result<(WlShellSurface, Event), DispatchError> {
+        let RawMessage { sender_id, opcode, args } = msg;
+        let err = || DispatchError::BadMessage { sender_id: sender_id.clone(), interface: "wl_shell_surface", opcode };
+        let mut it = args.into_iter();
+        let ev = match opcode {
+            0 => Event::Ping { serial: match it.next() { Some(Arg::Uint(v)) => v, _ => return Err(err()) } },
+            1 => Event::Configure { edges: match it.next() { Some(Arg::Uint(v)) => WEnum::from(v as u32), _ => return Err(err()) }, width: match it.next() { Some(Arg::Int(v)) => v, _ => return Err(err()) }, height: match it.next() { Some(Arg::Int(v)) => v, _ => return Err(err()) } },
+            2 => Event::PopupDone,
+            _ => return Err(err()),
+        };
+        Ok((sender_proxy(conn, sender_id, sdata), ev))
+    }
+    wl_proxy_struct!(WlShellSurface, WL_SHELL_SURFACE_DESC);
+    impl WlShellSurface {
+        pub fn pong(&self, serial: u32) { self.inner.send(0, &[SendArg::Uint(serial)]); }
+        pub fn _move(&self, seat: &all::wl_seat::WlSeat, serial: u32) { self.inner.send(1, &[SendArg::Object(Some(&seat.inner.id)), SendArg::Uint(serial)]); }
+        pub fn resize(&self, seat: &all::wl_seat::WlSeat, serial: u32, edges: Resize) { self.inner.send(2, &[SendArg::Object(Some(&seat.inner.id)), SendArg::Uint(serial), SendArg::Uint(u32::from(edges))]); }
+        pub fn set_toplevel(&self) { self.inner.send(3, &[]); }
+        pub fn set_transient(&self, parent: &all::wl_surface::WlSurface, x: i32, y: i32, flags: Transient) { self.inner.send(4, &[SendArg::Object(Some(&parent.inner.id)), SendArg::Int(x), SendArg::Int(y), SendArg::Uint(u32::from(flags))]); }
+        pub fn set_fullscreen(&self, method: FullscreenMethod, framerate: u32, output: Option<&all::wl_output::WlOutput>) { self.inner.send(5, &[SendArg::Uint(u32::from(method)), SendArg::Uint(framerate), SendArg::Object(output.map(|o| &o.inner.id))]); }
+        pub fn set_popup(&self, seat: &all::wl_seat::WlSeat, serial: u32, parent: &all::wl_surface::WlSurface, x: i32, y: i32, flags: Transient) { self.inner.send(6, &[SendArg::Object(Some(&seat.inner.id)), SendArg::Uint(serial), SendArg::Object(Some(&parent.inner.id)), SendArg::Int(x), SendArg::Int(y), SendArg::Uint(u32::from(flags))]); }
+        pub fn set_maximized(&self, output: Option<&all::wl_output::WlOutput>) { self.inner.send(7, &[SendArg::Object(output.map(|o| &o.inner.id))]); }
+        pub fn set_title(&self, title: String) { self.inner.send(8, &[SendArg::Str(Some(to_cstring(title)))]); }
+        pub fn set_class(&self, class_: String) { self.inner.send(9, &[SendArg::Str(Some(to_cstring(class_)))]); }
+    }
+}

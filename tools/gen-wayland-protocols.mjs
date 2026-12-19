@@ -19,7 +19,6 @@ const KEYWORDS = new Set([
   "__object",
 ]);
 
-const SKIP_CORE = new Set(["wl_shell", "wl_shell_surface"]);
 const EXTERNAL_STUBS = new Map([["zwp_tablet_tool_v2", "DUMMY_ZWP_TABLET_TOOL_V2_INTERFACE"]]);
 
 // Grouped so every file stays well below 800 LOC and has no underscore prefix family.
@@ -28,7 +27,7 @@ const BUCKETS = {
   surface: ["wl_surface", "wl_subcompositor", "wl_subsurface", "wl_output"],
   input: ["wl_seat", "wl_pointer", "wl_keyboard", "wl_touch"],
   transfer: ["wl_data_offer", "wl_data_source", "wl_data_device", "wl_data_device_manager"],
-  shell: ["xdg_wm_base", "xdg_positioner", "xdg_surface", "xdg_toplevel", "xdg_popup"],
+  shell: ["xdg_wm_base", "xdg_positioner", "xdg_surface", "xdg_toplevel", "xdg_popup", "wl_shell", "wl_shell_surface"],
   desktop: [
     "xdg_activation_v1", "xdg_activation_token_v1",
     "xdg_wm_dialog_v1", "xdg_dialog_v1",
@@ -74,10 +73,11 @@ const BUCKETS = {
     "org_kde_kwin_appmenu_manager", "org_kde_kwin_appmenu",
     "org_kde_kwin_blur_manager", "org_kde_kwin_blur",
   ],
+  qt: ["qt_surface_extension", "qt_extended_surface"],
 };
 
-// 8 core desktop protocols (38 interfaces) enabled by `rune-wayland`'s `wayland-core` feature.
-// The remaining 22 protocols (55 interfaces) in `TARGET_XMLS` are gated behind `wayland`.
+// 8 core desktop protocols (40 interfaces) enabled by `rune-wayland`'s `wayland-core` feature.
+// The remaining 23 protocols (57 interfaces) in `TARGET_XMLS` are gated behind `wayland`.
 const CORE_PROTOCOLS = new Set([
   "wayland.xml",
   "xdg-shell.xml",
@@ -121,6 +121,7 @@ const TARGET_XMLS = [
   "wlr-virtual-pointer-unstable-v1.xml",
   "appmenu.xml",
   "blur.xml",
+  "surface-extension.xml",
 ];
 
 function ident(s) {
@@ -491,7 +492,6 @@ function main() {
     const isCoreProtocol = CORE_PROTOCOLS.has(name);
     for (const c of doc.children) {
       if (c.tag !== "interface") continue;
-      if (name === "wayland.xml" && SKIP_CORE.has(c.attrs.name)) continue;
       if (isCoreProtocol) coreInterfaces.add(c.attrs.name);
       ifaceMap.set(c.attrs.name, {
         name: c.attrs.name,

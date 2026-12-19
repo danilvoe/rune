@@ -9,8 +9,11 @@ use rune_wayland::protocol::wl_compositor::WlCompositor;
 use rune_wayland::protocol::wl_output::WlOutput;
 use rune_wayland::protocol::wl_registry::{self, WlRegistry};
 use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::protocol::wl_shell::WlShell;
 use rune_wayland::protocol::wl_shm::WlShm;
 use rune_wayland::protocol::wl_surface::WlSurface;
+#[cfg(feature = "wayland-full")]
+use rune_wayland::qt::surface_extension::client::qt_surface_extension::QtSurfaceExtension;
 use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
 use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
@@ -92,6 +95,9 @@ pub(crate) struct WaylandState {
     pub(crate) compositor: Option<WlCompositor>,
     pub(crate) shm: Option<WlShm>,
     pub(crate) xdg_wm_base: Option<XdgWmBase>,
+    pub(crate) wl_shell: Option<WlShell>,
+    #[cfg(feature = "wayland-full")]
+    pub(crate) qt_surface_extension: Option<QtSurfaceExtension>,
     pub(crate) decoration_manager: Option<ZxdgDecorationManagerV1>,
     pub(crate) fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     pub(crate) viewporter: Option<WpViewporter>,
@@ -134,6 +140,9 @@ impl WaylandState {
             compositor: None,
             shm: None,
             xdg_wm_base: None,
+            wl_shell: None,
+            #[cfg(feature = "wayland-full")]
+            qt_surface_extension: None,
             decoration_manager: None,
             fractional_scale_manager: None,
             viewporter: None,
@@ -449,6 +458,14 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 }
                 "xdg_wm_base" => {
                     state.xdg_wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "wl_shell" => {
+                    state.wl_shell = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                #[cfg(feature = "wayland-full")]
+                "qt_surface_extension" => {
+                    state.qt_surface_extension =
+                        Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "zxdg_decoration_manager_v1" => {
                     state.decoration_manager = Some(registry.bind(name, version.min(1), qh, ()));

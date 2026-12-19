@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use raw_window_handle::{DisplayHandle, HandleError};
 use rune_wayland::{Connection, EventQueue, QueueHandle};
+use rune_wayland::protocol::wl_shell_surface;
 use rune_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
 
 use crate::backend::{
@@ -28,7 +29,7 @@ use crate::monitor::MonitorHandle;
 use crate::platform::startup_notify;
 use crate::unix::QueuedEvent;
 use crate::unix::poll_loop::{WakePipe, poll_fds};
-use crate::window::{ActivationToken, Fullscreen, Theme, WindowAttributes, WindowId};
+use crate::window::{ActivationToken, Fullscreen, Theme, WindowAttributes};
 
 use super::WaylandOwnedDisplay;
 use super::output::OutputInfo;
@@ -83,7 +84,8 @@ impl WaylandActiveLoop {
     }
 
     pub(crate) fn has_server_decorations(&self) -> bool {
-        self.state.borrow().decoration_manager.is_some()
+        let st = self.state.borrow();
+        st.decoration_manager.is_some() && st.xdg_wm_base.is_some()
     }
 
     pub(crate) fn wayland_connection(&self) -> Connection {
@@ -112,47 +114,127 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             .compositor
             .clone()
             .ok_or_else(|| OsError::new("Wayland compositor global wl_compositor unavailable"))?;
-        let xdg_wm_base = state
-            .xdg_wm_base
-            .clone()
-            .ok_or_else(|| OsError::new("Wayland xdg_wm_base global unavailable"))?;
+        let xdg_wm_base = state.xdg_wm_base.clone();
+        let wl_shell = state.wl_shell.clone();
+        if xdg_wm_base.is_none() && wl_shell.is_none() {
+            return Err(OsError::new(
+                "Wayland missing required wl_compositor and xdg_wm_base or wl_shell global",
+            ));
+        }
 
         let wl_surface = compositor.create_surface(&self.qh, ());
         let window_id = make_window_id(&wl_surface);
-        let xdg_surface = xdg_wm_base.get_xdg_surface(&wl_surface, &self.qh, WindowObjectData(window_id));
-        let xdg_toplevel = xdg_surface.get_toplevel(&self.qh, WindowObjectData(window_id));
 
-        let decoration = state.decoration_manager.as_ref().map(|mgr| {
-            let deco = mgr.get_toplevel_decoration(&xdg_toplevel, &self.qh, WindowObjectData(window_id));
-            deco.set_mode(if attrs.decorations {
-                ZxdgDecoMode::ServerSide
-            } else {
-                ZxdgDecoMode::ClientSide
+        let (
+            xdg_surface,
+            xdg_toplevel,
+            wl_shell_surface,
+            decoration,
+            fractional_scale,
+            viewport,
+            initial_configure_done,
+            wl_maximized,
+            wl_fullscreen,
+        ) = if let Some(xdg_wm_base) = xdg_wm_base {
+            let xdg_surface =
+                xdg_wm_base.get_xdg_surface(&wl_surface, &self.qh, WindowObjectData(window_id));
+            let xdg_toplevel = xdg_surface.get_toplevel(&self.qh, WindowObjectData(window_id));
+
+            let decoration = state.decoration_manager.as_ref().map(|mgr| {
+                let deco =
+                    mgr.get_toplevel_decoration(&xdg_toplevel, &self.qh, WindowObjectData(window_id));
+                deco.set_mode(if attrs.decorations {
+                    ZxdgDecoMode::ServerSide
+                } else {
+                    ZxdgDecoMode::ClientSide
+                });
+                deco
             });
-            deco
-        });
 
-        let fractional_scale = state.fractional_scale_manager.as_ref().map(|mgr| {
-            mgr.get_fractional_scale(&wl_surface, &self.qh, WindowObjectData(window_id))
-        });
-        let viewport = state.viewporter.as_ref().map(|vp| vp.get_viewport(&wl_surface, &self.qh, ()));
+            let fractional_scale = state.fractional_scale_manager.as_ref().map(|mgr| {
+                mgr.get_fractional_scale(&wl_surface, &self.qh, WindowObjectData(window_id))
+            });
+            let viewport =
+                state.viewporter.as_ref().map(|vp| vp.get_viewport(&wl_surface, &self.qh, ()));
+
+            xdg_toplevel.set_title(attrs.title.clone());
+            if let Some(app_id) = attrs.wayland.app_id.as_deref() {
+                xdg_toplevel.set_app_id(app_id.to_owned());
+            }
+            if attrs.maximized {
+                xdg_toplevel.set_maximized();
+            }
+            if let Some(Fullscreen::Borderless(_)) | Some(Fullscreen::Exclusive(_)) =
+                attrs.fullscreen
+            {
+                xdg_toplevel.set_fullscreen(None);
+            }
+
+            (
+                Some(xdg_surface),
+                Some(xdg_toplevel),
+                None,
+                decoration,
+                fractional_scale,
+                viewport,
+                false,
+                false,
+                false,
+            )
+        } else if let Some(wl_shell) = wl_shell {
+            let shell_surface =
+                wl_shell.get_shell_surface(&wl_surface, &self.qh, WindowObjectData(window_id));
+            shell_surface.set_title(attrs.title.clone());
+            if let Some(app_id) = attrs.wayland.app_id.as_deref() {
+                shell_surface.set_class(app_id.to_owned());
+            }
+            let fullscreen = attrs.fullscreen.is_some();
+            let maximized = attrs.maximized && !fullscreen;
+            if fullscreen {
+                shell_surface.set_fullscreen(
+                    wl_shell_surface::FullscreenMethod::Default,
+                    0,
+                    None,
+                );
+            } else if maximized {
+                shell_surface.set_maximized(None);
+            } else {
+                shell_surface.set_toplevel();
+            }
+            let fractional_scale = state.fractional_scale_manager.as_ref().map(|mgr| {
+                mgr.get_fractional_scale(&wl_surface, &self.qh, WindowObjectData(window_id))
+            });
+            let viewport =
+                state.viewporter.as_ref().map(|vp| vp.get_viewport(&wl_surface, &self.qh, ()));
+            (
+                None,
+                None,
+                Some(shell_surface),
+                None,
+                fractional_scale,
+                viewport,
+                true,
+                maximized,
+                fullscreen,
+            )
+        } else {
+            return Err(OsError::new("Wayland xdg_wm_base and wl_shell globals unavailable"));
+        };
+
+        #[cfg(feature = "wayland-full")]
+        let qt_extended_surface = if wl_shell_surface.is_some() {
+            state.qt_surface_extension.as_ref().map(|ext| {
+                ext.get_extended_surface(&wl_surface, &self.qh, WindowObjectData(window_id))
+            })
+        } else {
+            None
+        };
 
         let initial_size = attrs
             .inner_size
             .map(|s| s.to_logical::<u32>(1.0))
             .unwrap_or_else(|| LogicalSize::new(800, 600));
         let initial_size = LogicalSize::new(initial_size.width.max(1), initial_size.height.max(1));
-
-        xdg_toplevel.set_title(attrs.title.clone());
-        if let Some(app_id) = attrs.wayland.app_id.as_deref() {
-            xdg_toplevel.set_app_id(app_id.to_owned());
-        }
-        if attrs.maximized {
-            xdg_toplevel.set_maximized();
-        }
-        if let Some(Fullscreen::Borderless(_)) | Some(Fullscreen::Exclusive(_)) = attrs.fullscreen {
-            xdg_toplevel.set_fullscreen(None);
-        }
 
         let mut win_state = WaylandWindowState {
             conn: self.conn.clone(),
@@ -163,6 +245,12 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             wl_surface: wl_surface.clone(),
             xdg_surface,
             xdg_toplevel,
+            wl_shell_surface,
+            #[cfg(feature = "wayland-full")]
+            qt_extended_surface,
+            qt_visibility: None,
+            wl_maximized,
+            wl_fullscreen,
             decoration,
             fractional_scale,
             viewport,
@@ -191,7 +279,7 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             enabled_buttons: attrs.enabled_buttons,
             theme: attrs.preferred_theme,
             content_corner_radius: 0.0,
-            initial_configure_done: false,
+            initial_configure_done,
             frame_callback_state: FrameCallbackState::None,
             next_frame_callback_id: 0,
             pending_frame_callback: None,
@@ -345,9 +433,11 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
             .roundtrip(&mut state)
             .map_err(|e| EventLoopError::Os(OsError::new(format!("Wayland roundtrip failed: {e}"))))?;
 
-        if state.compositor.is_none() || state.xdg_wm_base.is_none() {
+        if state.compositor.is_none()
+            || (state.xdg_wm_base.is_none() && state.wl_shell.is_none())
+        {
             return Err(EventLoopError::Os(OsError::new(
-                "Wayland compositor missing required wl_compositor or xdg_wm_base global",
+                "Wayland compositor missing required wl_compositor and xdg_wm_base or wl_shell global",
             )));
         }
 

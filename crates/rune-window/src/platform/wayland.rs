@@ -119,7 +119,7 @@ pub trait WindowExtWayland {
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
     fn wayland_surface(&self) -> Option<rune_wayland::protocol::wl_surface::WlSurface>;
 
-    /// Returns a cloned [`wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel`] proxy.
+    /// Returns a cloned [`wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel`] proxy, or `None` for `wl_shell` fallback windows and other backends.
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
     fn wayland_toplevel(
         &self,
@@ -204,7 +204,7 @@ impl WindowExtWayland for Window {
     fn wayland_toplevel(
         &self,
     ) -> Option<rune_wayland::xdg::shell::client::xdg_toplevel::XdgToplevel> {
-        as_wayland_window(self).map(WaylandWindow::wayland_toplevel)
+        as_wayland_window(self).and_then(WaylandWindow::wayland_toplevel)
     }
 
     fn set_wayland_parent(&self, parent: Option<&Window>) -> bool {
