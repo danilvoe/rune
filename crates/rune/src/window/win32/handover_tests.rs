@@ -316,12 +316,20 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
     assert_eq!(s_gpu_hw, "handed");
     assert!(c_gpu_hw.committed);
 
-    // 5. CpuFirst::Only: stays on CPU with 0 GPU work for plain and cosmetic frames (frame 1 and
-    // mid-session), and still hands over for hard content (NativeSurface, LayerMask, ElementShader).
+    // 5. CpuFirst::Only: stays on CPU with 0 GPU work for plain, cosmetic and degradable
+    // non-surface blockers (frame 1 and mid-session); NativeSurface and non-degradable blockers
+    // still hand over (frame 1 waits, mid-session paints degraded or keeps previous frame).
     let (c_only, s_only, _) = simulate_handover(AdapterEnv::Hardware(rune_gpu::DeviceType::DiscreteGpu), CpuFirst::Only, Policy::Automatic, None);
     assert_eq!(s_only, "waiting");
     assert_eq!(c_only, FakeCounters::default());
-    for reason in [NeedsGpu::TurnedLayer, NeedsGpu::LayerBlur] {
+    for reason in [
+        NeedsGpu::TurnedLayer,
+        NeedsGpu::LayerBlur,
+        NeedsGpu::LayerMask,
+        NeedsGpu::ElementShader,
+        NeedsGpu::Effect,
+        NeedsGpu::LinearBlend,
+    ] {
         for ready in [false, true] {
             let (c_ng, s_ng, p_ng) = simulate_handover(AdapterEnv::SoftwareOnly, CpuFirst::Only, Policy::Automatic, Some((ready, reason)));
             assert_eq!(s_ng, "waiting", "Only {reason:?} ready={ready}");
@@ -329,17 +337,32 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
             assert_eq!(
                 p_ng,
                 Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu }),
+                "Only {reason:?} ready={ready}",
             );
         }
     }
-    for hard in [NeedsGpu::NativeSurface, NeedsGpu::LayerMask, NeedsGpu::ElementShader] {
-        let (c_hard, s_hard, p_hard) = simulate_handover(AdapterEnv::SoftwareOnly, CpuFirst::Only, Policy::Automatic, Some((true, hard)));
-        assert_eq!(s_hard, "handed", "Only hard {hard:?}");
-        assert_eq!(
-            p_hard,
-            Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware }),
-        );
-        assert!(c_hard.committed);
+    for hard in [
+        NeedsGpu::NativeSurface,
+        NeedsGpu::SlugText,
+        NeedsGpu::OutlineGlyph,
+        NeedsGpu::UnknownKind,
+        NeedsGpu::Target,
+    ] {
+        for ready in [false, true] {
+            let (c_hard, s_hard, p_hard) = simulate_handover(AdapterEnv::SoftwareOnly, CpuFirst::Only, Policy::Automatic, Some((ready, hard)));
+            assert_eq!(s_hard, "handed", "Only hard {hard:?} ready={ready}");
+            let paint = match (ready, hard) {
+                (false, _) => NeedsGpuPaint::WaitForGpu,
+                (true, NeedsGpu::NativeSurface) => NeedsGpuPaint::PaintDegraded,
+                (true, _) => NeedsGpuPaint::KeepPreviousFrame,
+            };
+            assert_eq!(
+                p_hard,
+                Some(NeedsGpuPolicy { paint, escalation: NeedsGpuEscalation::EscalateAllowSoftware }),
+                "Only hard {hard:?} ready={ready}",
+            );
+            assert!(c_hard.committed);
+        }
     }
 }
 

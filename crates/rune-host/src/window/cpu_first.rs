@@ -22,11 +22,8 @@
 /// `RUNE_CPU_FIRST` (on Windows, Linux, and macOS) and `globalThis.RUNE_CPU_FIRST` (on web) override the
 /// configured builder value without a rebuild, matching `RUNE_GPU_BACKEND`:
 ///
-/// - `"0"` or `"off"` selects [`CpuFirst::Off`].
-/// - `"only"` selects [`CpuFirst::Only`].
-/// - `"auto"` selects [`CpuFirst::Auto`].
-/// - `"gpu"` or `"prefer-gpu"` selects [`CpuFirst::Gpu`].
-/// - Unset, empty, or unrecognized values leave the builder value in effect.
+/// - Env values: `"0"`/`"off"` -> `Off`, `"only"` -> `Only`, `"auto"` -> `Auto`, `"gpu"`/`"prefer-gpu"` -> `Gpu`;
+///   others keep the builder, except Linux `/etc/os-release` `ID=auroraos` with unset `Auto` -> `Only`.
 ///
 /// # Platform notes
 ///
@@ -34,27 +31,20 @@
 ///   [`CpuFirst::Auto`] with the automatic adapter policy (`WGPU_ADAPTER_NAME` unset), machines whose
 ///   only DXGI/wgpu adapters are software ones (WARP) stay on `CpuPainter` instead of handing over
 ///   at idle, and an opaque second window ignores any software GPU held in the shared pool by a
-///   transparent window or overlay. On a confirmed software-only opaque window or explicit
-///   [`CpuFirst::Only`], purely cosmetic modifiers (`El::blur`, non-90° `TurnedLayer`,
-///   `ScrollFade::blur`, `LayerMotionBlur`, nested `El::backdrop_blur`) paint degraded live on
-///   `CpuPainter` on both frame 1 and mid-session without escalating to WARP. When a frame
-///   requires hard GPU content (`NativeSurface`, semantic `LayerMask`, `ElementShader`,
-///   compositor `Effect`, `LinearBlend`, `SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`),
-///   WARP builds off the UI thread without waiting for an idle frame, while mid-session degradable
-///   elements paint live instead of freezing the window and frame 1 stays cloaked until drawn.
+///   transparent window or overlay. Cosmetic modifiers (`El::blur`, non-90° `TurnedLayer`,
+///   `ScrollFade::blur`, `LayerMotionBlur`, `backdrop_blur`) and, under `Only`, `LayerMask`, `ElementShader`,
+///   `Effect`, `LinearBlend` (not `NativeSurface`) paint degraded; `NativeSurface`/non-degradable build on WARP, frame 1 waits.
 ///   Under [`CpuFirst::Gpu`], opaque windows still open on `CpuPainter` for instant first paint,
 ///   then always hand over to the GPU once ready in the background—including WARP—and reuse a live
 ///   pooled software GPU, staying gracefully on `CpuPainter` if no GPU device can be created at all.
 ///   Hardware GPU machines, transparent windows, overlays, pinned `WGPU_ADAPTER_NAME` adapters, and
 ///   [`CpuFirst::Off`] are unchanged.
-/// - **Linux**: applies to visible opaque windows that do not already hold a GPU device. Under
-///   [`CpuFirst::Only`], background GPU handover does not start on idle and cosmetic modifiers
-///   paint degraded on `CpuPainter` on both frame 1 and mid-session without starting a GPU; hard
-///   GPU content still triggers GPU handover. Under [`CpuFirst::Auto`] with `WGPU_ADAPTER_NAME`
-///   unset, the background GPU starts on idle, and when its adapter is a software one
-///   (`wgpu::DeviceType::Cpu`: lavapipe, llvmpipe) the window stays on `CpuPainter` for plain and
-///   cosmetic-only frames instead of handing over to it; a frame that requires hard GPU content
-///   hands over to it while mid-session degradable frames paint live instead of freezing.
+/// - **Linux**: applies to visible opaque windows with no existing GPU. Under [`CpuFirst::Only`],
+///   idle handover does not start; cosmetic modifiers, `LayerMask`, `ElementShader`, `Effect`,
+///   `LinearBlend` (except `NativeSurface`) paint degraded on frame 1 and mid-session;
+///   `NativeSurface`/non-degradable hand over. Under `Auto` with `WGPU_ADAPTER_NAME` unset, the
+///   background GPU starts on idle; software adapters (`wgpu::DeviceType::Cpu`: lavapipe, llvmpipe)
+///   keep plain/cosmetic frames on `CpuPainter`, while hard GPU content hands over and mid-session degradable frames paint live.
 ///   Under [`CpuFirst::Gpu`], opaque windows still open on `CpuPainter` and start background GPU
 ///   handover on idle, but never defer software adapters (`lavapipe`/`llvmpipe`), handing over once
 ///   ready and staying gracefully on `CpuPainter` if no GPU device can be created at all.
@@ -157,16 +147,31 @@ pub enum CpuFirst {
     Gpu,
     /// Open opaque windows on the CPU renderer and do not start background GPU handover on idle.
     ///
-    /// On Windows and Linux, a frame that hits a GPU-only feature still triggers GPU handover so
-    /// the frame can render; transparent windows (unless Linux pre-swapchain GPU startup fails
-    /// with no pinned adapter) and windows that already have a GPU keep using the GPU. On web
-    /// full-window pages, inline canvases (`App::canvas_id`), and web islands, stays on the 2D
-    /// CPU canvas without requesting WebGPU or WebGL2.
+    /// On Windows and Linux, `NativeSurface` and non-degradable content hand over; degradable
+    /// reasons except `NativeSurface` (`LayerMask`, `ElementShader`, `Effect`, `LinearBlend`, cosmetic)
+    /// paint degraded on CPU; other windows keep GPU behavior, web pages/islands stay on CPU 2D.
     Only,
     /// Skip CPU-first startup and open directly on the GPU without falling back to the CPU
     /// renderer if no GPU surface can be made (on web, skip the 2D CPU canvas underlay and start
     /// directly on WebGPU/WebGL2).
     Off,
+}
+
+#[doc(hidden)] pub fn aurora_os_release(content: &str) -> bool {
+    content.lines().any(|line| {
+        let Some((key, value)) = line.split_once('=') else { return false; };
+        key.trim() == "ID" && value.trim().trim_matches(|c| c == '"' || c == '\'').eq("auroraos")
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn running_on_aurora() -> bool {
+    static AURORA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AURORA.get_or_init(|| std::fs::read_to_string("/etc/os-release").is_ok_and(|c| aurora_os_release(&c)))
+}
+#[cfg(not(target_os = "linux"))]
+const fn running_on_aurora() -> bool {
+    false
 }
 
 impl CpuFirst {
@@ -192,10 +197,21 @@ impl CpuFirst {
         env.and_then(Self::parse_env).unwrap_or(self)
     }
 
-    /// Effective mode on desktop, resolving `RUNE_CPU_FIRST` over `self`.
+    #[doc(hidden)] pub fn resolve_with_aurora(self, env: Option<&str>, aurora: bool) -> Self {
+        if env.is_none() && aurora && matches!(self, Self::Auto) {
+            return Self::Only;
+        }
+        self.resolve(env)
+    }
+
+    #[doc(hidden)] pub fn resolve_effective(self, env: Option<&str>) -> Self {
+        self.resolve_with_aurora(env, running_on_aurora())
+    }
+
+    /// Effective mode on desktop, resolving `RUNE_CPU_FIRST` over `self` (unset `Auto` -> `Only` on Aurora OS).
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub fn effective(self) -> Self {
-        self.resolve(crate::env::var("RUNE_CPU_FIRST").as_deref())
+        self.resolve_effective(crate::env::var("RUNE_CPU_FIRST").as_deref())
     }
 
     /// Whether a desktop window opens on the CPU renderer given its transparency, whether this
@@ -300,10 +316,8 @@ impl CpuFirst {
     /// reported `reason` (already promoted to a hard blocker if any non-cosmetic blocker exists in
     /// the same scene).
     ///
-    /// - Confirmed software-only windows (`CpuGpuState::SoftwareDeferred`, `CpuGpuState::Failed`)
-    ///   and explicit [`CpuFirst::Only`] windows paint cosmetic modifiers (`LayerBlur`,
-    ///   `TurnedLayer`, `ScrollFadeBlur`, `LayerMotionBlur`, nested `BackdropBlur`) degraded on
-    ///   both frame 1 and mid-session with zero GPU escalation.
+    /// - Software-only windows and `Only` paint cosmetic modifiers degraded on frame 1/mid-session;
+    ///   `Only` also degrades `LayerMask`, `ElementShader`, `Effect`, `LinearBlend` (not `NativeSurface`).
     /// - After permanent GPU failure (`CpuGpuState::Failed`), hard blockers never silently degrade
     ///   as cosmetic OK: they return `NeedsGpuEscalation::GpuUnavailable` so hosts record/log the
     ///   diagnostic, and `NativeSurface` refuses degraded painting (`Unavailable` on frame 1 so
@@ -313,11 +327,8 @@ impl CpuFirst {
     ///   `Waiting` or `Building`) probe hardware only (`ProbeHardwareOnly`) on cosmetic modifiers:
     ///   a hardware GPU promotes cleanly once; a software-only host defers into
     ///   `SoftwareDeferred` without escalating to WARP or `lavapipe`.
-    /// - Hard content blockers (`NativeSurface`, `LayerMask`, `ElementShader`, `Effect`,
-    ///   `LinearBlend`, `SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`), pinned adapters
-    ///   (`Policy::Pinned`), [`CpuFirst::Gpu`], and [`CpuFirst::Off`] still escalate
-    ///   (`EscalateAllowSoftware`) while painting degradable mid-session frames live so the window
-    ///   does not freeze.
+    /// - Hard blockers (`NativeSurface`, `LayerMask`, `ElementShader`, `Effect`, `LinearBlend`,
+    ///   `SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`), pinned, `Gpu`/`Off` still escalate.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub const fn needs_gpu_policy(
@@ -379,7 +390,7 @@ impl CpuFirst {
                 }
             }
             CpuGpuState::Waiting | CpuGpuState::Building => {
-                if matches!(self, Self::Only) && cosmetic {
+                if matches!(self, Self::Only) && degradable && !matches!(reason, crate::render::cpu_boot::NeedsGpu::NativeSurface) {
                     return NeedsGpuPolicy {
                         paint: NeedsGpuPaint::PaintDegraded,
                         escalation: NeedsGpuEscalation::StayOnCpu,
@@ -778,7 +789,8 @@ fn needs_gpu_log_enabled() -> bool {
 mod feature_warn;
 #[doc(hidden)]
 pub use feature_warn::{
-    format_missing_cpu_boot_warning, warn_missing_cpu_boot, warn_missing_cpu_boot_with,
+    format_missing_cpu_boot_warning, format_missing_cpu_boot_warning_with_aurora,
+    warn_missing_cpu_boot, warn_missing_cpu_boot_with,
 };
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]

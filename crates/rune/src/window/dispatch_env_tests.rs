@@ -4,7 +4,7 @@
 use std::fmt::Debug;
 use std::time::Duration;
 
-use super::cpu_first::CpuFirst;
+use super::cpu_first::{CpuFirst, aurora_os_release};
 use super::keyboard_dispatch::{KeyboardDispatch, step_immediate_core};
 use super::pointer_dispatch::{PointerDispatch, step_immediate_pointer_core};
 use super::resize_sync::ResizeSync;
@@ -160,8 +160,10 @@ fn effective_env_child() {
     assert_eq!(ResizeSync::On.effective(), expected.1, "resize_sync case={resize}");
     assert_eq!(ResizeSync::Off.effective(), expected.2, "resize_sync case={resize}");
 
+    let host_aurora = std::fs::read_to_string("/etc/os-release").is_ok_and(|content| aurora_os_release(&content));
+    let auto_unset = CpuFirst::Auto.resolve_with_aurora(None, host_aurora);
     let expected = match cpu {
-        "unset" => (CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off),
+        "unset" => (auto_unset, CpuFirst::Only, CpuFirst::Off),
         "zero" | "off" => (CpuFirst::Off, CpuFirst::Off, CpuFirst::Off),
         "only" => (CpuFirst::Only, CpuFirst::Only, CpuFirst::Only),
         "auto" => (CpuFirst::Auto, CpuFirst::Auto, CpuFirst::Auto),

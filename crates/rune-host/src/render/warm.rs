@@ -499,12 +499,12 @@ fn make_owned(
 }
 
 /// Starts prewarming the primary GPU and renderer according to `mode` on Windows and Linux.
-/// Skips `CpuFirst::Only` (window opens on CPU only) and avoids speculative software adapters on
-/// `CpuFirst::Auto`.
+/// Skips `CpuFirst::Only` (including Linux Aurora OS `Auto` with unset `RUNE_CPU_FIRST`) and avoids
+/// speculative software adapters on `CpuFirst::Auto`.
 #[doc(hidden)] pub fn start_for(mode: crate::CpuFirst) {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
-        let resolved = mode.resolve(crate::env::var("RUNE_CPU_FIRST").as_deref());
+        let resolved = mode.resolve_effective(crate::env::var("RUNE_CPU_FIRST").as_deref());
         if resolved == crate::CpuFirst::Only || live().is_some() {
             return;
         }

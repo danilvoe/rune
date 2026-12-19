@@ -8,9 +8,9 @@ use super::CpuFirst;
 static MISSING_CPU_BOOT_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Formats the warning message when `configured` or `env` explicitly requests CPU-first rendering
-/// in a build without the `cpu-boot` feature.
+/// in a build without the `cpu-boot` feature, resolving Aurora OS's unset-`Auto` default to `Only`.
 ///
-/// Returns `None` when the default [`CpuFirst::Auto`] is active with no recognized override, or
+/// Returns `None` when [`CpuFirst::Auto`] is effectively active with no recognized override, or
 /// when the resolved mode is [`CpuFirst::Off`].
 #[doc(hidden)]
 pub fn format_missing_cpu_boot_warning(
@@ -18,8 +18,19 @@ pub fn format_missing_cpu_boot_warning(
     env_name: &str,
     env: Option<&str>,
 ) -> Option<String> {
+    format_missing_cpu_boot_warning_with_aurora(configured, env_name, env, super::running_on_aurora())
+}
+
+/// Pure form of [`format_missing_cpu_boot_warning`] with an explicit Aurora OS flag.
+#[doc(hidden)]
+pub fn format_missing_cpu_boot_warning_with_aurora(
+    configured: CpuFirst,
+    env_name: &str,
+    env: Option<&str>,
+    aurora: bool,
+) -> Option<String> {
     let parsed_env = env.and_then(CpuFirst::parse_env);
-    let effective = parsed_env.unwrap_or(configured);
+    let effective = configured.resolve_with_aurora(env, aurora);
     if effective == CpuFirst::Off {
         return None;
     }
@@ -27,6 +38,8 @@ pub fn format_missing_cpu_boot_warning(
         format!("{env_name}={raw}")
     } else if matches!(configured, CpuFirst::Only | CpuFirst::Gpu) {
         format!("CpuFirst::{configured:?}")
+    } else if env.is_none() && aurora && configured == CpuFirst::Auto {
+        "CpuFirst::Only (Aurora OS Auto default)".to_owned()
     } else {
         return None;
     };
