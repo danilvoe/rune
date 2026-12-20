@@ -26,7 +26,7 @@
   `origin`
   перенастроен на `https://github.com/danilvoe/rune.git`; форк использует
   `opencode/aurora/Cargo.toml` и config-патч `packaging/aurora/build.sh`
-  (актуально закреплена ревизия `b23ef826c80ad33bf7a29b7e3de8ce95368c19f2`
+  (актуально закреплена ревизия `6a3472cc0120e0d77a44a18d697bc9731bbfcbba`
   ветки `aurora`, см. `../opencode/AURORA_FORK.md`).
   Текущий прогресс: F1–F5 закрыты в объёме host + Emulator x86_64 (F4:
   геометрия/масштаб окна, qt_surface_extension, меню/ввод; clipboard —
@@ -34,9 +34,11 @@
   фокусу); дополнительно 2026-12-19 в opencode-слое для эмулятора x86_64
   закрыты `Permissions=Internet;UserDirs`, XDG-пути песочницы и встроенный
   `opencode-cli` 2.6.3 (локальный сервер, `/api/plugin` 200, данные
-  сохраняются); открыты F6 (armv7hl/aarch64 desktop, Windows-тест,
-  устройство), F7
-  (гигиена); prompt-текст композера opencode исправлен в UI opencode
+  сохраняются); F6: armv7hl-реальный desktop собран 2026-12-20 (остаются
+  MVK-T2101 Device, внешний сервер/SSH/OpenURI/сессия), открыта F7 (гигиена);
+  нецелевые платформы (Windows/macOS/обычный
+  Linux/wasm/мобильные) в объём порта не входят — цель только ОС Аврора
+  (`../AGENTS.md` §1); prompt-текст композера opencode исправлен в UI opencode
   (`session-view` `editor_frame`, `.grow(0.0)` → только `grow(1.0)` при
   `held`; форк Rune не менялся). 2026-12-20 (продолжение, Emulator x86_64):
   подтверждена внешняя вставка буфера обмена (постоянный
@@ -58,7 +60,7 @@
   `dev` → `avrora`. Все отличия фиксируются в
   `../opencode/AURORA_FORK.md`.
 - Кто использует: MVP-крейт `../opencode/aurora` (git-зависимость от форка
-  `https://github.com/danilvoe/rune.git`, ветка `aurora`, закреплённая ревизия `b23ef826c80ad33bf7a29b7e3de8ce95368c19f2`,
+  `https://github.com/danilvoe/rune.git`, ветка `aurora`, закреплённая ревизия `6a3472cc0120e0d77a44a18d697bc9731bbfcbba`,
   фичи `cpu-boot`, `text-full`, `embedded-sans`); реальный `opencode-desktop`
   через config-патч `[patch."https://github.com/anomalyco/rune"]` в
   `../opencode/packaging/aurora/build.sh` (x86_64, тот же форк/`rev`, без правки
@@ -169,7 +171,8 @@
   Aurora-дефолт для `warn_missing_cpu_boot`;
   `crates/rune/src/window/dispatch_env_tests.rs` сделан независимым от ОС
   хоста; `crates/rune/src/window/win32/handover_tests.rs` обновлён под F2
-  (Windows-only, не компилировался/не запускался, проверен rustfmt-парсингом);
+  (Windows-only, не компилировался/не запускался — нецелевая платформа, вне
+  объёма порта, см. `../AGENTS.md` §1; проверен rustfmt-парсингом);
   `crates/rune/src/window/cpu_first_tests.rs` обновлены/добавлены тесты;
   новый changelog `changelog/unreleased/2026-12-19-aurora-cpu-only.md`.
 - **Проверки F2/F3 (host):** `cargo test -p rune --lib
@@ -188,8 +191,8 @@
   `search`, `get_document` для `desktop_requirements`), затем истёк
   (`Сессия не найдена или истекла`): список `Permissions` для `.desktop`
   реального `opencode-desktop` позже сверен (MCP восстановился): добавлено `Permissions=Internet`; доступ к файлам/`UserDirs` — отдельная задача opencode-части.
-  Устройство в сессии 2026-12-19 не проверялось; armv7hl-реальный desktop не
-  собирался (packaging armv7hl пока MVP). Подробности —
+  Устройство в сессии 2026-12-19 не проверялось; на тот момент armv7hl-реальный
+  desktop не собирался (был MVP-крейт); он собран 2026-12-20 (F6, см. ниже). Подробности —
   `../opencode/docs/aurora-desktop.md`, `../opencode/AURORA_HISTORY.md`.
 - **F4 (сделано 2026-12-19, Compiled + Tested host; Emulator x86_64; коммит
   `79bcdb16`):** на эмуляторе AuroraOS-5.2.0.180 подтверждено probe-клиентом:
@@ -425,8 +428,8 @@
       `file-size.sh` errors 0. На эмуляторе запуск без `RUNE_CPU_FIRST`
       работает без `rune: no GPU`/`needs the GPU`; обычный Linux не затронут
       (тесты независимы от ОС хоста). Windows-only `win32/handover_tests.rs`
-      не компилировался/не запускался. Зафиксировано в
-      `../opencode/AURORA_FORK.md`.
+      не компилировался/не запускался — нецелевая платформа, вне объёма порта
+      (`../AGENTS.md` §1). Зафиксировано в `../opencode/AURORA_FORK.md`.
 - [x] **F4. Окно/масштаб `wl_shell` на эмуляторе — сделано 2026-12-19
       (Compiled + Tested host; Emulator x86_64; коммит `79bcdb16`).**
       - размер/масштаб окна: `wl_output` на эмуляторе 720×1600 `scale=1`;
@@ -491,27 +494,36 @@
         Maliit и `imInitiatedHide`/`activationLostEvent` на устройстве
         отдельно не воспроизводились; prompt-текст композера opencode
         исправлен в UI (Emulator x86_64 и T1).
-- [ ] **F6. Другие платформы:** `armv7hl` (MVK-T2101, Aurora 5.1.6) проверен
-      для MVP на уровне Device: cross `opencode/aurora/Dockerfile.armv7hl`
-      (Ubuntu 22.04/GCC 12, glibc 2.35 ≤ 2.38), RSS ≈ 30 МБ, окно/ввод
-      работают. `aarch64` (TrustPhone T1, Aurora 5.2.2.140) собран и проверен
-      на уровне Device 2026-12-20: тулчейн 1.99.1 + rustup-target, cross-образ
-      Ubuntu 22.04/GCC 12 (glibc 2.35 ≤ 2.38), без sysroot Platform SDK
-      (Rune dlopen Wayland/xkb); проверены F4/F5, локальный сервер
-      `opencode-cli` linux-arm64, CPU-only рендер (нет libvulkan/EGL/GLES в
-      картах), память/`wl_shm` (3 слота `rune-frame`, desktop Pss ≈145 МБ, CLI
-      VmRSS 278–480 МБ), clipboard, `Export logs`; выявлены noexec/IMA на
-      `$HOME` (правка `cli.rs`: bundled CLI напрямую из `/opt/app`) и ошибка
-      `OpenURI` каталога (`inode/directory`). Остаётся реальный
-      `opencode-desktop` для armv7hl (там MVP) и проверка MVK-T2101/5.1.6;
-      полный `opencode-desktop` на эмуляторе x86_64 проверен 2026-12-19/20
-      (`../opencode/docs/aurora-desktop.md`, §5h для T1). На эмуляторе
-      2026-12-20: `ElementShader`/`SlugText`/`NativeSurface` проверены,
-      `Effect` воспроизведён в release-сборке с office-engine `0.5.1-11`
-      (`Only` → `degraded_paint`, `Auto/gpu` → `needs_gpu=Effect`), CPU/память/
-      `wl_shm` измерены (desktop `Pss` 138 070 кБ,
-      CLI 262 883 кБ, 2 из 3 слотов `rune-frame`), внешний буфер обмена и
-      второе окно `wl_shell` проверены.
+- [ ] **F6. Платформы и проверки (целевая платформа — только ОС Аврора,
+      `../AGENTS.md` §1; нецелевые платформы — Windows/macOS/обычный
+      Linux/wasm/мобильные — вне объёма порта, их сборка/поломка не блокер):**
+      `armv7hl` (MVK-T2101, Aurora 5.1.6) проверен для MVP на уровне Device:
+      cross `opencode/aurora/Dockerfile.armv7hl` (Ubuntu 22.04/GCC 12,
+      glibc 2.35 ≤ 2.38), RSS ≈ 30 МБ, окно/ввод работают. **2026-12-20
+      реальный `opencode-desktop` для armv7hl собран** (`build.sh armv7hl`,
+      `Cross.toml`, `Dockerfile.armv7hl`, образ `opencode-aurora-armv7hl`,
+      `terminal/build.rs` → `arm-linux-gnueabihf.2.31`; в форке `6a3472cc`
+      `rune-media-surface` arm32 `fd_len`/`dev_ino`; RPM без `opencode-cli`,
+      т.к. Bun CLI для armv7hl не собирается); Device-проверка на MVK-T2101
+      не выполнялась — устройство 192.168.2.45 было недоступно по сети.
+      `aarch64` (TrustPhone T1, Aurora 5.2.2.140) собран и проверен на уровне
+      Device 2026-12-20: тулчейн 1.99.1 + rustup-target, cross-образ Ubuntu
+      22.04/GCC 12 (glibc 2.35 ≤ 2.38), без sysroot Platform SDK (Rune dlopen
+      Wayland/xkb); проверены F4/F5, локальный сервер `opencode-cli`
+      linux-arm64, CPU-only рендер (нет libvulkan/EGL/GLES в картах),
+      память/`wl_shm` (3 слота `rune-frame`, desktop Pss ≈145 МБ, CLI VmRSS
+      278–480 МБ), clipboard, `Export logs`; выявлены noexec/IMA на `$HOME`
+      (правка `cli.rs`: bundled CLI напрямую из `/opt/app`) и ошибка `OpenURI`
+      каталога (`inode/directory`). На эмуляторе 2026-12-20 проверены
+      `ElementShader`/`SlugText`/`NativeSurface`, `Effect` с office-engine
+      `0.5.1-11`, CPU/память/`wl_shm`, внешний буфер обмена и второе окно
+      `wl_shell`; по внешнему серверу закрыты TLS через OS root store,
+      DNS/имя хоста (`/etc/hosts`), pairing QR-плагин (эмулятор; §5j).
+      **Остаётся:** MVK-T2101/5.1.6/armv7hl Device; `OpenURI`/reveal на
+      файловом менеджере (`inode/directory`); SSH-плагин в песочнице
+      (`--private-bin` скрывает `/usr/bin/ssh`); создание сессии на внешнем
+      сервере с провайдером; UI-мелочи. Windows-only тест — нецелевая
+      платформа, вне объёма порта.
 - [ ] **F7. Гигиена форка/апстрима:** при добавлении кода — changelog в
       `changelog/unreleased/`, обновление комментариев/счётчиков, прогон
       `cargo check`/`cargo test` затронутых крейтов, проверка
@@ -597,7 +609,7 @@
 ### Замечания ревью 2026-12-19 (зафиксированы)
 
 - Исправлено: prewarm GPU на Авроре (`warm.rs` → `resolve_effective`, на эмуляторе исчезло `rune: no GPU...`); `warn_missing_cpu_boot` учитывает Aurora-дефолт; `dispatch_env_tests` не зависит от ОС хоста; относительный `AURORA_DESKTOP_TARGET_DIR` нормализован.
-- Закрыто 2026-12-20 (Compiled + Tested host): `cpu_first_tests.rs` — Aurora-тесты вынесены в `cpu_first_aurora_tests.rs` (939/1000 строк); стилистическая заметка к `trim_matches` исправлена; `cfg_attr` в `rune-core/src/env.rs` починил `wasm_target_tests`. Открыто: только Windows-only `win32/handover_tests.rs` (не компилировался/не запускался); реальные триггеры `Effect`/`ElementShader`/`SlugText` проверены на эмуляторе 2026-12-20; `Permissions=Internet` сверен с `aurora-docs` 5.2.0; доступ к файлам/`UserDirs` — отдельная задача opencode-части.
+- Закрыто 2026-12-20 (Compiled + Tested host): `cpu_first_tests.rs` — Aurora-тесты вынесены в `cpu_first_aurora_tests.rs` (939/1000 строк); стилистическая заметка к `trim_matches` исправлена; `cfg_attr` в `rune-core/src/env.rs` починил `wasm_target_tests`. Реальные триггеры `Effect`/`ElementShader`/`SlugText` проверены на эмуляторе 2026-12-20; `Permissions=Internet` сверен с `aurora-docs` 5.2.0; доступ к файлам/`UserDirs` — отдельная задача opencode-части. Windows-only `win32/handover_tests.rs` не компилировался — нецелевая платформа, вне объёма порта (`../AGENTS.md` §1).
 
 ## 4. Полезные команды и факты окружения
 
@@ -631,7 +643,9 @@
   `cargo test -p rune --lib window::dispatch_env_tests`,
   `cargo check -p rune-host`, `cargo clippy -p rune-host --lib`,
   `bash scripts/file-size.sh`. Windows-only
-  `crates/rune/src/window/win32/handover_tests.rs` на Linux не компилируется.
+  `crates/rune/src/window/win32/handover_tests.rs` на Linux не компилируется и
+  не требуется (нецелевая платформа, вне объёма порта). Для armv7hl:
+  `cargo check -p rune-media-surface --target armv7-unknown-linux-gnueabihf`.
 - Важные факты по Авроре (проверять через `aurora-docs`, версия 5.2.0):
   композитор Lipstick/QtWayland без `xdg_wm_base`, есть `wl_shell` v1;
   Vulkan API с 5.2 (но на 5.1 нет; на эмуляторе/устройстве наличие ICD не
@@ -653,7 +667,7 @@
 | 2026-12-19 | F2: в `needs_gpu_policy` для `CpuFirst::Only` все `degradable` причины кроме `NativeSurface` (`Effect`, `ElementShader`, `LayerMask`, `LinearBlend`, косметика) → `PaintDegraded + StayOnCpu` на первом кадре и mid-session при `Automatic`/`Pinned`; `NativeSurface` и `SlugText`/`OutlineGlyph`/`UnknownKind`/`Target` эскалируют; `Auto`/`Gpu`/`Off`/`SoftwareDeferred`/`Failed`/`HandingOver` не менялись. | сделано (Compiled + Tested host; в форке, ветка `aurora`, `61754083`); реальные триггеры в UI не воспроизводились |
 | 2026-12-19 | F3: выбран runtime-детект Авроры по `/etc/os-release` (`ID=auroraos`, `OnceLock`, только `cfg(target_os = "linux")`); при незаданном `RUNE_CPU_FIRST` и `CpuFirst::Auto` → `Only`, обычный Linux/заданный env без изменений. | сделано (Compiled + Tested host; в форке, ветка `aurora`, `61754083`); проверено на эмуляторе x86_64 |
 | 2026-12-19 | Prewarm: `crates/rune-host/src/render/warm.rs` `start_for` использует `resolve_effective`, чтобы на Авроре `Auto`+пустой env не запускал спекулятивный GPU-prewarm (до фикса `rune: no GPU...` без env, после — пропало); `feature_warn.rs` учитывает Aurora-дефолт. | сделано; проверено на эмуляторе x86_64 |
-| 2026-12-19 | Windows-only `crates/rune/src/window/win32/handover_tests.rs` обновлён под F2. | не компилировался/не запускался (только rustfmt-парсинг) — открыто |
+| 2026-12-19 | Windows-only `crates/rune/src/window/win32/handover_tests.rs` обновлён под F2. | не компилировался/не запускался (только rustfmt-парсинг); нецелевая платформа — вне объёма порта (`../AGENTS.md` §1) |
 | 2026-12-19 | NeedsGpu-скан 367 сцен на эмуляторе до F2/F3: 0 `needs the GPU`/`panic`/`no GPU`, 0 марок `cpu_first.needs_gpu`/`degraded_paint`; базовый UI на CPU идёт без блокеров. | выполнено (Emulator x86_64) |
 | 2026-12-19 | Реальный `opencode-desktop` (x86_64) с этим форком (config-патч в `.aurora-build/`) собран, подписан, установлен и запущен на эмуляторе AuroraOS-5.2.0.180 (без `RUNE_CPU_FIRST`, без Vulkan/EGL/GLES, `VmRSS` ≈ 143 580 кБ, 17 потоков; с `Permissions=Internet` первый запуск — диалог разрешений, после «Разрешить» окно открылось). | проверено (Emulator x86_64); устройство не проверялось |
 | 2026-12-19 | MCP `aurora-docs` работал с перерывами, затем восстановился; для `.desktop` сверено и добавлено `Permissions=Internet`; доступ к файлам/`UserDirs` не заявлялся; локальный сервер/`opencode-cli` в пакет не входит (sidecar: `GET /api/plugin ... Operation not supported (os error 95)`). | сеть проверена; файлы/CLI — следующая задача для opencode-части (не форка) |
@@ -667,5 +681,6 @@
 | 2026-12-20 (продолжение) | Внешняя вставка буфера обмена через `wl_data_source`-probe подтверждена (`Edit → Вставить`, `external-paste-42`, probe получил `send`); CPU/память/`wl_shm` измерены (desktop `VmRSS` 149 836 кБ / `Pss` 138 070 кБ, CLI 270 516/262 883 кБ, простой ≈0,1 %/0,6 %, memfd `rune-frame` 13 500 кБ, заняты 2/3 слота); второе окно `File → Новое окно` — полноэкранное в том же процессе (два memfd), без transient-родителя `wl_shell`. | выполнено (Emulator x86_64, 2026-12-20; код не менялся) |
 | 2026-12-20 (продолжение 2) | Реальный `Effect` в release x86_64: сборка `opencode-desktop` с `OPENCODE_OFFICE_ENGINE_SOURCE` (dev-feed) и `TRUST=sha256:cefb5008…04617`, реальный office-engine `0.5.1-11` установлен приложением; UI открыл `demo.docx` (1 страница), `Only` → `cpu_first.degraded_paint` без `needs_gpu`, `Auto/gpu` → `notes.cpu_first.needs_gpu=Effect` (`office-page-0`), `gpu.window.failed`/три попытки. | проверено (Emulator x86_64 + сборка/RPM/валидатор; код форка не менялся); `Effect` закрыт, открыты F6 (устройства/Windows/OpenURI на файловом менеджере) и F7 |
 | 2026-12-20 | Модель форка Rune: тонкий **живой** форк от `anomalyco/rune` (ветка `aurora`) с синхронизацией `upstream/dev` при каждом бампе пина Rune в `opencode` (и минимум раз в месяц); отвязанный «полноценный» mainline отклонён — апстрим движется очень быстро (+673 коммита от базы `e0f37acc` за ~2 суток), а наш дифф невелик (19 коммитов, 49 файлов), т. е. отложенная синхронизация только дороже. Ритуал — §2, правило — корневой `AGENTS.md` §2.10, задача F8. | принято 2026-12-20; F8 открыта |
-| 2026-12-20 (техдолги) | `cpu_first_tests.rs` 997 → 939 строк: Aurora-тесты вынесены в `cpu_first_aurora_tests.rs`; `trim_matches` упрощён в `rune-core/src/env.rs`; `cfg_attr` у `aurora_os_release` заменён на `not(target_os = "linux")` (починил `wasm_target_tests`). | сделано (Compiled + Tested host: `window::cpu_first::` 35 passed, `rune-core` 406 passed/1 ignored, `file-size` errors 0); Windows-only `handover_tests.rs` остаётся открыт |
+| 2026-12-20 (техдолги) | `cpu_first_tests.rs` 997 → 939 строк: Aurora-тесты вынесены в `cpu_first_aurora_tests.rs`; `trim_matches` упрощён в `rune-core/src/env.rs`; `cfg_attr` у `aurora_os_release` заменён на `not(target_os = "linux")` (починил `wasm_target_tests`). | сделано (Compiled + Tested host: `window::cpu_first::` 35 passed, `rune-core` 406 passed/1 ignored, `file-size` errors 0); Windows-only `handover_tests.rs` — нецелевая платформа, вне объёма порта |
 | 2026-12-20 (F9) | Aurora secure-IME: `aurora_secure.rs` + `ImeStepInput.secure_password` + `ime_core_with_aurora` + `commit_secure_text` на Linux; focused editable single-line secure поля получают `ImePurpose::Password` без cursor area/текста/preedit (курсор подавляется и в `step_input`, и в Maliit/`state_information` для Password), непустой `Ime::Commit` идёт как `Key::Text` + `InputCause::ImeCommit`; остальные платформы/multiline без изменений. | закрыто 2026-12-20 (Compiled + Tested host: `input::host_events::ime` 28 passed, `secure_text` 23 passed, `rune-window` 130 passed, clippy без новых замечаний, ревью-замечания закрыты; Emulator x86_64 + Device T1: 9 bullets/8 bullets Backspace; коммит `b23ef826`, запушен, пин поднят; RPM x86_64/aarch64 OK); MVK-T2101/5.1.6 не проверялся |
+| 2026-12-20 (F6) | Целевая платформа порта — только ОС Аврора (нецелевые платформы и Windows-тест вне объёма, `../AGENTS.md` §1). armv7hl: `rune-media-surface` `fd_len`/`dev_ino` приведены к `i64`/`u64` для 32-битного ARM (коммит `6a3472cc`, запушен; пин поднят на `6a3472cc…`); реальный `opencode-desktop` для armv7hl собран через `packaging/aurora/Dockerfile.armv7hl` + `Cross.toml` + `terminal/build.rs` (RPM без CLI, ELF32/GLIBC 2.35/без `libatomic`/`main`, test regular, валидатор OK); TLS через OS root store + `/etc/hosts`, pairing QR (эмулятор) и отказ самоподписанного TLS (T1) проверены. | сделано 2026-12-20 (Compiled host/armv7 + RPM, Emulator, Device T1); MVK-T2101 был недоступен по сети — остаётся Device-проверка; SSH-плагин/OpenURI каталога/создание сессии с провайдером открыты |
