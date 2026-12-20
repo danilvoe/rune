@@ -94,7 +94,7 @@ impl DmabufBuffer {
             let dev_ino = if unsafe { libc::fstat(raw_fd, stat.as_mut_ptr()) } == 0 {
                 // SAFETY: `fstat` succeeded and initialized `stat`.
                 let st = unsafe { stat.assume_init() };
-                Some((st.st_dev, st.st_ino))
+                Some((u64::from(st.st_dev), u64::from(st.st_ino)))
             } else {
                 None
             };
@@ -102,7 +102,7 @@ impl DmabufBuffer {
                 offset: plane.offset,
                 stride: plane.stride,
                 modifier: plane.modifier,
-                fd_len: len,
+                fd_len: i64::from(len),
                 dev_ino,
             });
             fd_lens.push(u64::try_from(len).unwrap_or(0));

@@ -1,0 +1,1 @@
+- **Build Rune for 32-bit ARM Linux (armv7hl, Aurora OS 5.1/5.2).** `rune-media-surface` converts the dmabuf `lseek` length and `fstat` device/inode pair to `i64`/`u64` so the Linux native-surface module compiles on 32-bit ARM as well as 64-bit targets; behavior on 64-bit platforms is unchanged.
