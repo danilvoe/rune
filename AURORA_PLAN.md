@@ -26,7 +26,8 @@
   `origin`
   перенастроен на `https://github.com/danilvoe/rune.git`; форк использует
   `opencode/aurora/Cargo.toml` и config-патч `packaging/aurora/build.sh`
-  (закреплена ревизия `baca8d1e9e8b0517a011b0cd6df8d738d245b01e` ветки `aurora`).
+  (актуально закреплена ревизия `060c7caff9fbdfeffa1469702dfec713bd363206`
+  ветки `aurora`, см. `../opencode/AURORA_FORK.md`).
   Текущий прогресс: F1–F5 закрыты в объёме host + Emulator x86_64 (F4:
   геометрия/масштаб окна, qt_surface_extension, меню/ввод; clipboard —
   частично, см. F4; F5: Maliit IME, клавиатура/ввод/Backspace/скрытие по
@@ -57,7 +58,7 @@
   `dev` → `avrora`. Все отличия фиксируются в
   `../opencode/AURORA_FORK.md`.
 - Кто использует: MVP-крейт `../opencode/aurora` (git-зависимость от форка
-  `https://github.com/danilvoe/rune.git`, ветка `aurora`, закреплённая ревизия `baca8d1e9e8b0517a011b0cd6df8d738d245b01e`,
+  `https://github.com/danilvoe/rune.git`, ветка `aurora`, закреплённая ревизия `060c7caff9fbdfeffa1469702dfec713bd363206`,
   фичи `cpu-boot`, `text-full`, `embedded-sans`); реальный `opencode-desktop`
   через config-патч `[patch."https://github.com/anomalyco/rune"]` в
   `../opencode/packaging/aurora/build.sh` (x86_64, тот же форк/`rev`, без правки
@@ -308,6 +309,55 @@
   результатах — `../opencode/AURORA_HISTORY.md`; не полагаться на историю
   чата.
 
+### Синхронизация с апстримом и границы форка (обновлено 2026-12-20)
+
+- **Модель:** тонкий живой форк от `anomalyco/rune` (ветка `aurora`), а не
+  отвязанный «полноценный» mainline. Обоснование: апстрим очень активен
+  (`dev` `6778d546…` на 2026-12-20 — +673 коммита от базы `e0f37acc…` за
+  ~2 суток), наш дифф невелик (19 коммитов, 49 файлов, +3320/−339; почти всё —
+  новые модули), пересечение с апстримом пока точечное; отвязанный форк не
+  убирает конфликты, а откладывает и удорожает их.
+- **Remotes:** `origin` = `https://github.com/danilvoe/rune.git` (форк,
+  ветка `aurora`), `upstream` = `https://github.com/anomalyco/rune.git`
+  (если remote ещё нет — добавить локально: `git remote add upstream …`).
+  База форка и закреплённая ревизия фиксируются ниже и в
+  `../opencode/AURORA_FORK.md`.
+- **Порядок и заморозка:** синхронизацию не смешивать с функциональными
+  правками. Сначала закрываются активные задачи форка/порта (F6, F7) и
+  результаты проверок фиксируются на текущей базе; затем F8 выполняется
+  отдельным этапом (merge `upstream/dev` + конфликтные адаптации + проверки
+  + отдельный бамп пина/доков), во время которого в `aurora` и `opencode`
+  действует заморозка функциональных правок. Вся новая работа после F8 —
+  уже на синхронизированной базе. Исключение (пересмотр порядка): если до
+  закрытия F6/F7 предстоят крупные правки горячих файлов Wayland
+  (`rune-window/src/unix/wayland/*`) или пауза затягивается — F8 делается
+  раньше, потому что отложенный merge дорожает.
+- **Ритуал при бампе пина Rune в `opencode` (и минимум раз в месяц):**
+  1. `git -C rune-aurora fetch upstream && git -C rune-aurora merge upstream/dev`
+     на ветке `aurora`; историю `aurora` не переписывать force-push'ем.
+  2. Конфликты решать в пользу апстрима, сохраняя аврорское поведение под
+     `running_on_aurora()`/`cfg` и не меняя обычный Linux/desktop.
+     Известные горячие точки: `crates/rune-window/Cargo.toml`,
+     `crates/rune-window/src/unix/wayland/{event_loop,state}.rs`; на
+     2026-12-20 из 16 upstream-коммитов по `rune-window` пересекались только
+     эти 3 файла.
+  3. Новый аврорский код — в отдельные модули (`aurora*.rs`, `maliit/`,
+     `aurora_intent.rs`), правки upstream-файлов — только минимальные точки
+     интеграции. Продуктовые решения (скрыть/отключить фичи) — в аврорском
+     слое `opencode`, не здесь.
+  4. Проверки host: `cargo check`/`cargo test` затронутых крейтов
+     (минимум `rune-wayland`, `rune-window` с `wayland,wayland-dlopen`,
+     `rune-host`, `rune-shell`, `rune-dbus`), `bash scripts/file-size.sh`,
+     `git diff` без секретов/личных путей; changelog в `changelog/unreleased/`.
+  5. Запушить `origin aurora`; обновить базу/дату синхронизации в этом файле
+     и `../opencode/AURORA_FORK.md`.
+  6. Синхронно обновить `rev` пина в `../opencode/aurora/Cargo.toml`,
+     `../opencode/aurora/Cargo.lock` и `../opencode/packaging/aurora/build.sh`
+     (проверить `grep -rn <старый rev>` — не должно остаться); манифесты
+     `packages/desktop` не трогать, пин `anomalyco/rune` в них прежний.
+  7. Тяжёлая сборка RPM/эмулятор/устройство — только по явной задаче
+     оператора (уровень проверки называть честно).
+
 ## 3. Задачи (backlog)
 
 - [x] **F1. Закрепить форк — выполнено 2026-12-19.** Форк
@@ -458,6 +508,24 @@
       `cargo check`/`cargo test` затронутых крейтов, проверка
       `scripts/file-size.sh`/`scripts/folder-shape.sh` при необходимости,
       `git diff` без личных путей/секретов.
+- [ ] **F8. Синхронизация форка с актуальным upstream (открыто 2026-12-20;
+      после F6/F7, отдельным этапом).** Ветка `aurora` стоит на базе
+      `e0f37acc7267…`; апстрим `anomalyco/rune`
+      `dev` на 2026-12-20 — `6778d54658a7…` (+673 коммита к базе).
+      Не смешивать с функциональными правками: сначала закрыть F6/F7 на
+      текущей базе, затем выполнить F8 с заморозкой правок в `aurora` и
+      `opencode` (если только оставшиеся правки не затрагивают крупно
+      горячие файлы Wayland — тогда пересмотреть порядок и сделать F8
+      раньше). По ритуалу из §2 «Синхронизация с апстримом»: влить
+      `upstream/dev` в
+      `aurora`, разрешить конфликты (ожидаемые точки: `rune-window/Cargo.toml`,
+      `unix/wayland/{event_loop,state}.rs`), прогнать host-проверки
+      затронутых крейтов и `scripts/file-size.sh`, обновить базу/дату здесь и
+      в `../opencode/AURORA_FORK.md`, обновить пин форка в трёх файлах
+      `opencode` (`aurora/Cargo.toml`, `aurora/Cargo.lock`,
+      `packaging/aurora/build.sh`). Критерий: `aurora` содержит актуальный
+      upstream, opencode собирается с новым пином (уровень Compiled/Tested
+      host; RPM/эмулятор — по явной задаче оператора).
 
 ### Замечания ревью 2026-12-19 (зафиксированы)
 
@@ -531,3 +599,4 @@
 | 2026-12-20 | Реальные NeedsGpu-триггеры: `ElementShader` проверен временным плагином (`Only`: `degraded_paint`; `auto`: `needs_gpu=ElementShader`); `NativeSurface` воспроизведён в переходном `render_tier=None` (`--renderer gpu --scene browser --zoom 0.5` + `RUNE_TEXT_SCALE=1`): `notes.cpu_first.needs_gpu=NativeSurface`, mark, `gpu.window.failed`, затем CPU-кадр; в CPU-only обходится `cpu_pixels_mode=true`; `Effect` в штатной release x86_64 недостижим (egg `ON_GPU` только на GPU-пути, office `--office-check`: lazy engine not installed). | `ElementShader`/`NativeSurface` проверено (Emulator); `Effect` воспроизведён 2026-12-20 в сборке с office-engine (см. строку ниже) |
 | 2026-12-20 (продолжение) | Внешняя вставка буфера обмена через `wl_data_source`-probe подтверждена (`Edit → Вставить`, `external-paste-42`, probe получил `send`); CPU/память/`wl_shm` измерены (desktop `VmRSS` 149 836 кБ / `Pss` 138 070 кБ, CLI 270 516/262 883 кБ, простой ≈0,1 %/0,6 %, memfd `rune-frame` 13 500 кБ, заняты 2/3 слота); второе окно `File → Новое окно` — полноэкранное в том же процессе (два memfd), без transient-родителя `wl_shell`. | выполнено (Emulator x86_64, 2026-12-20; код не менялся) |
 | 2026-12-20 (продолжение 2) | Реальный `Effect` в release x86_64: сборка `opencode-desktop` с `OPENCODE_OFFICE_ENGINE_SOURCE` (dev-feed) и `TRUST=sha256:cefb5008…04617`, реальный office-engine `0.5.1-11` установлен приложением; UI открыл `demo.docx` (1 страница), `Only` → `cpu_first.degraded_paint` без `needs_gpu`, `Auto/gpu` → `notes.cpu_first.needs_gpu=Effect` (`office-page-0`), `gpu.window.failed`/три попытки. | проверено (Emulator x86_64 + сборка/RPM/валидатор; код форка не менялся); `Effect` закрыт, открыты F6 (устройства/Windows/OpenURI на файловом менеджере) и F7 |
+| 2026-12-20 | Модель форка Rune: тонкий **живой** форк от `anomalyco/rune` (ветка `aurora`) с синхронизацией `upstream/dev` при каждом бампе пина Rune в `opencode` (и минимум раз в месяц); отвязанный «полноценный» mainline отклонён — апстрим движется очень быстро (+673 коммита от базы `e0f37acc` за ~2 суток), а наш дифф невелик (19 коммитов, 49 файлов), т. е. отложенная синхронизация только дороже. Ритуал — §2, правило — корневой `AGENTS.md` §2.10, задача F8. | принято 2026-12-20; F8 открыта |
