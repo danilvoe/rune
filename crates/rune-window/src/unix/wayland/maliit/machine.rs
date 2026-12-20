@@ -268,7 +268,9 @@ pub(crate) fn state_information(target: &MaliitTarget) -> VarDict {
     let password = target.purpose == ImePurpose::Password;
     let interactive = target.purpose == ImePurpose::Normal;
     let mut info = focus_state(true);
-    if let Some((x, y, w, h)) = target.cursor {
+    // Password targets never publish cursor geometry (including a stale area from the
+    // previously focused field); the keyboard still shows via Show.
+    if !password && let Some((x, y, w, h)) = target.cursor {
         info.insert(
             "cursorRectangle".into(),
             Value::Struct(vec![

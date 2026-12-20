@@ -1,9 +1,11 @@
 use super::{
-    ImeOp, ImeOutcome, ImeStep, ImeSync, ime_core, ime_event_core, ime_event_core_for, ime_ops,
-    ime_sync_step, ime_sync_step_with_compose,
+    ImeOp, ImeOutcome, ImeStep, ImeStepInput, ImeSync, ime_core, ime_core_with_aurora,
+    ime_event_core, ime_event_core_for, ime_ops, ime_sync_step, ime_sync_step_with_compose,
 };
 use crate::platform::layer_shell_machine::text_input::{self, CursorRect, Effect, Event};
-use crate::{Cx, El, Env, Ime, Runtime, TextEdit, TextStyle, col, el, text_input};
+use crate::{
+    Cx, El, Env, Ime, ImePurpose, InputCause, Runtime, TextEdit, TextStyle, col, el, text_input,
+};
 
 #[derive(Default)]
 struct TwoFields {
@@ -656,4 +658,241 @@ fn layer_shell_programmatic_field_switch_resets_native_compose_without_disabling
     let (step, effects) = run_sync(&mut rt, &mut ime, &mut ti, &mut native_compose_active);
     assert!(step.cancel);
     assert_eq!(effects, vec![Effect::ResetCompose]);
+}
+
+#[test]
+fn aurora_secure_password_step_enables_password_purpose_without_cursor_area() {
+    let input = ImeStepInput {
+        reset: false,
+        area: None,
+        purpose: ImePurpose::Terminal,
+        secure_focus: true,
+        secure_password: true,
+        focused: true,
+        scale: 1.0,
+        keep_warm: false,
+    };
+    let mut ime = ImeSync::default();
+    let was = ime.is_os_associated();
+    let first = ime.step_input(input);
+    assert_eq!(
+        first,
+        ImeStep {
+            cancel: false,
+            set_allowed: Some(true),
+            set_purpose: Some(ImePurpose::Password),
+            cursor_area: None,
+        }
+    );
+    assert_eq!(
+        ime_ops(was, first).into_iter().collect::<Vec<_>>(),
+        vec![
+            ImeOp::SetPurpose(ImePurpose::Password),
+            ImeOp::SetAllowed(true),
+        ],
+    );
+    assert!(ime.is_enabled());
+
+    // Steady frame on the same secure password field emits no further window calls.
+    let steady = ime.step_input(input);
+    assert_eq!(
+        steady,
+        ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: None }
+    );
+
+    // Window blur disables the password IME.
+    let blur = ime.step_input(ImeStepInput { focused: false, ..input });
+    assert_eq!(blur.set_allowed, Some(false));
+    assert!(!ime.is_enabled());
+
+    // Without the Aurora secure-password policy, a secure focus with an area stays disabled.
+    let mut denied = ImeSync::default();
+    let denied_step = denied.step_input(ImeStepInput {
+        area: Some([10.0, 20.0, 2.0, 18.0]),
+        secure_password: false,
+        ..input
+    });
+    assert_eq!(denied_step.set_allowed, None);
+    assert!(!denied.is_enabled());
+
+    // Switching normal -> secure -> normal keeps the cursor suppressed only for secure focus,
+    // restores Normal on return, and clear() forgets the Password purpose so it is resent.
+    let mut mixed = ImeSync::default();
+    let a = [10.0, 20.0, 2.0, 18.0];
+    let b = [40.0, 60.0, 2.0, 18.0];
+    let normal = ImeStepInput {
+        reset: false,
+        area: Some(a),
+        purpose: ImePurpose::Normal,
+        secure_focus: false,
+        secure_password: false,
+        focused: true,
+        scale: 1.0,
+        keep_warm: false,
+    };
+    let normal_step = mixed.step_input(normal);
+    assert_eq!(normal_step.set_allowed, Some(true));
+    assert_eq!(normal_step.cursor_area, Some(a));
+    let secure = ImeStepInput {
+        reset: false,
+        area: None,
+        purpose: ImePurpose::Normal,
+        secure_focus: true,
+        secure_password: true,
+        focused: true,
+        scale: 1.0,
+        keep_warm: false,
+    };
+    let secure_step = mixed.step_input(secure);
+    assert_eq!(secure_step.set_allowed, None);
+    assert_eq!(secure_step.set_purpose, Some(ImePurpose::Password));
+    assert_eq!(secure_step.cursor_area, None);
+    // A supplied area is still suppressed while secure_password is active.
+    let with_area = mixed.step_input(ImeStepInput { area: Some(b), ..secure });
+    assert_eq!(with_area.set_purpose, None);
+    assert_eq!(with_area.cursor_area, None);
+    // clear() while Password is active forgets the purpose so the next secure focus resends it.
+    mixed.clear();
+    assert!(!mixed.is_enabled());
+    let after_clear = mixed.step_input(secure);
+    assert_eq!(after_clear.set_allowed, Some(true));
+    assert_eq!(after_clear.set_purpose, Some(ImePurpose::Password));
+    let back_step = mixed.step_input(ImeStepInput { area: Some(b), ..normal });
+    assert_eq!(back_step.set_allowed, None);
+    assert_eq!(back_step.set_purpose, Some(ImePurpose::Normal));
+    assert_eq!(back_step.cursor_area, Some(b));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn aurora_secure_single_line_commit_routes_as_ime_commit_and_ignores_preedit() {
+    struct S {
+        pw: TextEdit,
+        causes: Vec<Option<InputCause>>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(300.0, 80.0).child(
+            text_input(&s.pw, TextStyle::new(14.0, 400.0))
+                .key("pw")
+                .single_line()
+                .secure()
+                .size(260.0, 32.0)
+                .on_edit(|s: &mut S| &mut s.pw)
+                .on_input_change(|s: &mut S, tx| s.causes.push(tx.input_cause())),
+        )
+    }
+
+    let mut pw = TextEdit::default().secure();
+    pw.focused = true;
+    let mut rt = Runtime::new(
+        S { pw, causes: Vec::new() },
+        view,
+        (300.0, 80.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    assert!(rt.core().has_secure_focus());
+    assert_eq!(
+        rt.core().focused_editable_input().map(|(_, single, secure)| (single, secure)),
+        Some((true, true))
+    );
+
+    // Preedit is not published or applied on a secure single-line field on Aurora.
+    ime_core_with_aurora(
+        rt.core_mut(),
+        None,
+        Ime::Preedit("pw".into(), Some((1, 1)), Vec::new()),
+        true,
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.pw.text, "");
+    assert_eq!(rt.state.pw.preedit(), None);
+
+    // Empty commits stay ignored (never routed as Key::Text).
+    ime_core_with_aurora(rt.core_mut(), None, Ime::Commit(String::new()), true);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pw.text, "");
+    assert!(rt.state.causes.is_empty());
+
+    // Non-Aurora Linux keeps ignoring secure commits through TextEdit::ime.
+    ime_core_with_aurora(rt.core_mut(), None, Ime::Commit("ignored".into()), false);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pw.text, "");
+
+    // Aurora routes the non-empty secure commit via Key::Text with InputCause::ImeCommit.
+    ime_core_with_aurora(rt.core_mut(), None, Ime::Commit("pw".into()), true);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pw.text, "pw");
+    assert_eq!(rt.state.causes, [Some(InputCause::ImeCommit)]);
+}
+
+#[test]
+fn aurora_secure_multiline_commit_is_not_intercepted() {
+    struct S {
+        pw: TextEdit,
+        causes: Vec<Option<InputCause>>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(300.0, 100.0).child(
+            text_input(&s.pw, TextStyle::new(14.0, 400.0))
+                .key("pw")
+                .secure()
+                .size(260.0, 60.0)
+                .on_edit(|s: &mut S| &mut s.pw)
+                .on_input_change(|s: &mut S, tx| s.causes.push(tx.input_cause())),
+        )
+    }
+
+    let mut pw = TextEdit::default().secure();
+    pw.focused = true;
+    let mut rt = Runtime::new(
+        S { pw, causes: Vec::new() },
+        view,
+        (300.0, 100.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        rt.core().focused_editable_input().map(|(_, single, secure)| (single, secure)),
+        Some((false, true))
+    );
+
+    ime_core_with_aurora(rt.core_mut(), None, Ime::Commit("ignored".into()), true);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pw.text, "");
+    assert!(rt.state.causes.is_empty());
+}
+
+#[test]
+fn aurora_plain_field_commit_keeps_ordinary_ime_routing() {
+    struct S {
+        text: TextEdit,
+        causes: Vec<Option<InputCause>>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(300.0, 80.0).child(
+            text_input(&s.text, TextStyle::new(14.0, 400.0))
+                .key("text")
+                .single_line()
+                .size(260.0, 32.0)
+                .on_edit(|s: &mut S| &mut s.text)
+                .on_input_change(|s: &mut S, tx| s.causes.push(tx.input_cause())),
+        )
+    }
+
+    let mut text = TextEdit::default();
+    text.focused = true;
+    let mut rt = Runtime::new(
+        S { text, causes: Vec::new() },
+        view,
+        (300.0, 80.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    assert!(!rt.core().has_secure_focus());
+
+    ime_core_with_aurora(rt.core_mut(), None, Ime::Commit("ok".into()), true);
+    rt.frame(0.0);
+    assert_eq!(rt.state.text.text, "ok");
+    assert_eq!(rt.state.causes, [Some(InputCause::ImeCommit)]);
 }

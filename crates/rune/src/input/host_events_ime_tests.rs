@@ -1,4 +1,6 @@
-use super::{ImeStep, ImeSync, ime_core, ime_sync_step, winit_ime_purpose};
+use super::{
+    ImeStep, ImeSync, aurora_secure_ime_policy, ime_core, ime_sync_step, winit_ime_purpose,
+};
 use crate::{Cx, El, Env, Ime, ImePurpose, Runtime, TextEdit, TextStyle, col, el, text_input};
 
 #[test]
@@ -870,4 +872,12 @@ fn ime_sync_note_ime_tracks_same_turn_preedit_and_commit_across_focus_moves() {
         );
         assert!(ime_ops(was, step).is_empty());
     }
+}
+
+#[test]
+fn aurora_secure_ime_policy_only_allows_aurora_secure_single_line() {
+    assert!(aurora_secure_ime_policy(true, true));
+    assert!(!aurora_secure_ime_policy(false, true));
+    assert!(!aurora_secure_ime_policy(true, false));
+    assert!(!aurora_secure_ime_policy(false, false));
 }

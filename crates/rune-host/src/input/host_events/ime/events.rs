@@ -15,6 +15,38 @@ use super::{ImeOutcome, ImeSync, PlatformIme};
 /// Translates a host-neutral IME event (with any reconversion selection range) into the runtime.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[doc(hidden)] pub fn ime_core(rt: &mut RuntimeCore, select: Option<Range<usize>>, ime: Ime) {
+    #[cfg(target_os = "linux")]
+    ime_core_with_aurora(rt, select, ime, rune_core::env::running_on_aurora());
+    #[cfg(not(target_os = "linux"))]
+    ime_core_with_aurora(rt, select, ime, false);
+}
+
+/// Translates a host-neutral IME event into the runtime under an explicit Aurora OS policy.
+///
+/// On Linux/Aurora, a non-empty `Ime::Commit` for a focused editable secure single-line field
+/// is routed through the secure `Key::Text` + `InputCause::ImeCommit` path instead of
+/// `TextEdit::ime` (which ignores IME events on secure fields). Preedit, empty commits,
+/// reconversion selections, multiline secure fields, non-Aurora Linux, and other platforms
+/// keep the ordinary routing.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[doc(hidden)] pub fn ime_core_with_aurora(
+    rt: &mut RuntimeCore,
+    select: Option<Range<usize>>,
+    ime: Ime,
+    on_aurora: bool,
+) {
+    #[cfg(target_os = "linux")]
+    let ime = match super::aurora_secure::intercept_secure_commit(
+        rt,
+        ime,
+        on_aurora,
+        select.is_some(),
+    ) {
+        Some(ime) => ime,
+        None => return,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = on_aurora;
     // A reconversion the input method confirmed comes first: the composition it starts replaces
     // that range.
     if let Some(range) = select {

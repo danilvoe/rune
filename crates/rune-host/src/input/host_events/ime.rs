@@ -11,7 +11,9 @@ use crate::edit::Ime;
 use crate::input::dead_key;
 use crate::runtime::RuntimeCore;
 
+mod aurora_secure;
 mod events;
+#[doc(hidden)] pub use aurora_secure::aurora_secure_ime_policy;
 #[allow(unused_imports)]
 #[doc(hidden)] pub use events::*;
 
@@ -92,6 +94,9 @@ impl Default for ImeSync {
     #[doc(hidden)] pub area: Option<[f32; 4]>,
     #[doc(hidden)] pub purpose: crate::ImePurpose,
     #[doc(hidden)] pub secure_focus: bool,
+    /// Aurora policy: allow the IME on a focused editable single-line secure field and publish
+    /// `ImePurpose::Password` without publishing cursor area, surrounding text, or preedit.
+    #[doc(hidden)] pub secure_password: bool,
     #[doc(hidden)] pub focused: bool,
     #[doc(hidden)] pub scale: f32,
     #[doc(hidden)] pub keep_warm: bool,
@@ -251,6 +256,7 @@ impl ImeSync {
             area,
             purpose,
             secure_focus,
+            secure_password: false,
             focused,
             scale,
             keep_warm: false,
@@ -265,7 +271,14 @@ impl ImeSync {
     #[doc(hidden)] pub fn step_input(&mut self, input: ImeStepInput) -> ImeStep {
         let was_enabled = self.is_enabled();
         let was_associated = self.is_os_associated();
-        let want_enabled = input.area.is_some() && !input.secure_focus && input.focused;
+        let secure_password = input.secure_focus && input.secure_password;
+        let purpose = if secure_password {
+            crate::ImePurpose::Password
+        } else {
+            input.purpose
+        };
+        let want_enabled = input.focused
+            && ((input.area.is_some() && !input.secure_focus) || secure_password);
         let want_parked = !want_enabled
             && input.keep_warm
             && !input.secure_focus
@@ -298,16 +311,20 @@ impl ImeSync {
             }
             None
         };
-        let set_purpose = (want_enabled && self.purpose != Some(input.purpose)).then(|| {
-            self.purpose = Some(input.purpose);
-            input.purpose
+        let set_purpose = (want_enabled && self.purpose != Some(purpose)).then(|| {
+            self.purpose = Some(purpose);
+            purpose
         });
-        let cursor_area = match (&mut self.allowed, input.area) {
-            (ImeAllowed::Enabled { sent }, Some(a)) if *sent != Some((a, input.scale)) => {
-                *sent = Some((a, input.scale));
-                Some(a)
+        let cursor_area = if secure_password {
+            None
+        } else {
+            match (&mut self.allowed, input.area) {
+                (ImeAllowed::Enabled { sent }, Some(a)) if *sent != Some((a, input.scale)) => {
+                    *sent = Some((a, input.scale));
+                    Some(a)
+                }
+                _ => None,
             }
-            _ => None,
         };
         ImeStep {
             cancel: active_reset || cancel_dk,
@@ -416,11 +433,17 @@ fn ime_sync_step_inner(
     } else if pointer_pressed {
         ime_state.reset_dead_key();
     }
+    let secure_focus = rt.has_secure_focus();
+    // Only probe the Aurora OS policy when a secure field has focus so ordinary fields never
+    // pay the per-frame check.
+    let secure_password = secure_focus
+        && aurora_secure::aurora_secure_ime_enabled(rt, rune_core::env::running_on_aurora());
     let mut step = ime_state.step_input(ImeStepInput {
         reset,
         area,
         purpose: rt.edit.ime_purpose,
-        secure_focus: rt.has_secure_focus(),
+        secure_focus,
+        secure_password,
         focused,
         scale: rt.window_scale(),
         keep_warm,

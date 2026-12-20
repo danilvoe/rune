@@ -136,6 +136,15 @@ fn password_target_sets_hidden_text_hints() {
 }
 
 #[test]
+fn password_target_never_publishes_cursor_rectangle() {
+    let mut target = target(1, Some((10, 20, 30, 40)));
+    target.purpose = ImePurpose::Password;
+    let info = state_information(&target);
+    assert_eq!(info.get("cursorRectangle"), None);
+    assert_eq!(info.get("hiddenText"), Some(&Value::Bool(true)));
+}
+
+#[test]
 fn get_key_maps_letters_to_keyboard_input() {
     let key = qt_key_event(6, 65, "a", false).unwrap();
     let mut machine = MaliitMachine::new();

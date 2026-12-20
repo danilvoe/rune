@@ -526,8 +526,9 @@ impl RuntimeCore {
     }
 
     /// Routes committed soft-keyboard text into the focused secure field as `Key::Text`,
-    /// keeping `TextEdit::ime` closed to composition on passwords (matching `web_secure`).
-    #[cfg(any(target_os = "android", any(test, feature = "test-helpers")))]
+    /// keeping `TextEdit::ime` closed to composition on passwords (matching `web_secure`);
+    /// used by Android soft keyboards and, on Linux, Aurora OS's Maliit secure-IME path.
+    #[cfg(any(target_os = "android", target_os = "linux", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub fn commit_secure_text(&mut self, text: String) -> bool {
         if text.is_empty()
             || !self

@@ -535,23 +535,57 @@
       `packaging/aurora/build.sh`). Критерий: `aurora` содержит актуальный
       upstream, opencode собирается с новым пином (уровень Compiled/Tested
       host; RPM/эмулятор — по явной задаче оператора).
-- [ ] **F9. Secure-IME на Авроре (открыто 2026-12-20; найдено при проверке
-      внешнего сервера, `../opencode/docs/aurora-desktop.md` §5i).**
-      При фокусе `SecretInput`/secure-поля `rune-host`
-      (`crates/rune-host/src/input/host_events/ime.rs:268`,
-      `ImeState::step_input`) отключает IME
+- [x] **F9. Secure-IME на Авроре (реализовано в рабочем дереве 2026-12-20;
+      Compiled + Tested host; без коммита/пуша/пина).**
+      Ранее при фокусе `SecretInput`/secure-поля `rune-host`
+      (`crates/rune-host/src/input/host_events/ime.rs`,
+      `ImeState::step_input`) отключал IME
       (`want_enabled = input.area.is_some() && !input.secure_focus &&
       input.focused`), поэтому Maliit-мост
       (`crates/rune-window/src/unix/wayland/state.rs:414,464`,
-      `st.has_focus() && st.ime_allowed`) скрывает клавиатуру и не получает
+      `st.has_focus() && st.ime_allowed`) скрывал клавиатуру и не получал
       цель; на Авроре без аппаратной клавиатуры пароль в диалоге
-      «Добавить сервер»/«Редактировать сервер» ввести нельзя. Нужно на
-      Авроре разрешить Maliit для secure single-line полей без публикации
-      окружающего текста/preedit (например, отдельная политика
-      `ImePurpose::Password`/`running_on_aurora()`), добавить changelog и
-      host-проверки; после правки — бамп пина Rune в `opencode`
-      (`aurora/Cargo.toml`, `aurora/Cargo.lock`, `packaging/aurora/build.sh`)
-      и пересборка RPM (эмулятор/T1 — по явной задаче оператора).
+      «Добавить сервер»/«Редактировать сервер» ввести было нельзя.
+      Реализовано: `crates/rune-host/src/input/host_events/ime/aurora_secure.rs`
+      (новый) — `aurora_secure_ime_policy(on_aurora, secure_single_line)` и
+      `aurora_secure_ime_enabled` (focused editable single-line secure),
+      `intercept_secure_commit`; `ImeStepInput.secure_password` разрешает IME
+      на Авроре с `ImePurpose::Password` и `cursor_area=None` (без публикации
+      cursor area/окружающего текста/preedit); `ime_core_with_aurora` в
+      `ime/events.rs` перехватывает непустой `Ime::Commit` для такого поля и
+      вызывает `RuntimeCore::commit_secure_text` (`Key::Text` +
+      `InputCause::ImeCommit`; cfg `commit_secure_text` в
+      `crates/rune-runtime/src/runtime/input/keys/focused.rs` расширен на
+      `target_os = "linux"`). `Preedit`, пустой `Commit`, `Select`, multiline
+      secure поля и обычный Linux/Windows/macOS/wasm/Android/iOS не менялись.
+      Тесты: `host_events/ime_linux_tests.rs` (шаг `ImeSync` с паролем,
+      подавление cursor area даже при `area: Some`, порядок `ime_ops`,
+      normal→secure→normal, `clear()`, secure single-line commit →
+      `ImeCommit`, пустой commit/не-Aurora preedit игнорируются, multiline не
+      перехватывается, обычное поле на Aurora идёт обычным путём),
+      `host_events_ime_tests.rs` (чистая политика), `ime_win32_tests.rs`
+      (`secure_password: false`); в `rune-window` —
+      `unix/wayland/state.rs` не передаёт stale `ime_cursor_area` в
+      `MaliitTarget` для Password, `maliit/machine.rs` не публикует
+      `cursorRectangle` для Password, тест
+      `password_target_never_publishes_cursor_rectangle`; changelog
+      `changelog/unreleased/2026-12-20-aurora-secure-ime.md`.
+      Проверки host: `cargo test -p rune --lib input::host_events::ime` —
+      28 passed, `secure_text` — 23 passed, `cargo test -p rune-window --lib
+      --features wayland,wayland-dlopen` — 130 passed, `cargo check` rune-host/
+      rune-runtime и `rune-window --features wayland-core` OK, clippy без новых
+      замечаний в изменённых файлах, `file-size`/`folder-shape` errors 0,
+      `git diff --check` чисто.
+      Независимое ревью: найдены 2 major (Linux-gate теста Aurora-коммита;
+      cursor area не подавлялся в `step_input`/stale в Maliit) и 2 minor
+      (недостающие тесты ветвей; `!on_aurora` short-circuit) — исправлены;
+      повторное ревью подтвердило закрытие (плюс исправлено minor про
+      состояние `clear()` в тесте; см. `opencode/AURORA_HISTORY.md`).
+      Осталось: коммит/пуш форка, бамп пина в `opencode`
+      (`aurora/Cargo.toml`, `aurora/Cargo.lock`, `packaging/aurora/build.sh`),
+      пересборка RPM и проверка на эмуляторе/TrustPhone T1/MVK-T2101 (по
+      явной задаче оператора). На хосте обычный Linux (`running_on_aurora()`
+      = false); Aurora-ветка покрыта тестами с явным `on_aurora=true`.
 
 ### Замечания ревью 2026-12-19 (зафиксированы)
 
@@ -627,3 +661,4 @@
 | 2026-12-20 (продолжение 2) | Реальный `Effect` в release x86_64: сборка `opencode-desktop` с `OPENCODE_OFFICE_ENGINE_SOURCE` (dev-feed) и `TRUST=sha256:cefb5008…04617`, реальный office-engine `0.5.1-11` установлен приложением; UI открыл `demo.docx` (1 страница), `Only` → `cpu_first.degraded_paint` без `needs_gpu`, `Auto/gpu` → `notes.cpu_first.needs_gpu=Effect` (`office-page-0`), `gpu.window.failed`/три попытки. | проверено (Emulator x86_64 + сборка/RPM/валидатор; код форка не менялся); `Effect` закрыт, открыты F6 (устройства/Windows/OpenURI на файловом менеджере) и F7 |
 | 2026-12-20 | Модель форка Rune: тонкий **живой** форк от `anomalyco/rune` (ветка `aurora`) с синхронизацией `upstream/dev` при каждом бампе пина Rune в `opencode` (и минимум раз в месяц); отвязанный «полноценный» mainline отклонён — апстрим движется очень быстро (+673 коммита от базы `e0f37acc` за ~2 суток), а наш дифф невелик (19 коммитов, 49 файлов), т. е. отложенная синхронизация только дороже. Ритуал — §2, правило — корневой `AGENTS.md` §2.10, задача F8. | принято 2026-12-20; F8 открыта |
 | 2026-12-20 (техдолги) | `cpu_first_tests.rs` 997 → 939 строк: Aurora-тесты вынесены в `cpu_first_aurora_tests.rs`; `trim_matches` упрощён в `rune-core/src/env.rs`; `cfg_attr` у `aurora_os_release` заменён на `not(target_os = "linux")` (починил `wasm_target_tests`). | сделано (Compiled + Tested host: `window::cpu_first::` 35 passed, `rune-core` 406 passed/1 ignored, `file-size` errors 0); Windows-only `handover_tests.rs` остаётся открыт |
+| 2026-12-20 (F9) | Aurora secure-IME: `aurora_secure.rs` + `ImeStepInput.secure_password` + `ime_core_with_aurora` + `commit_secure_text` на Linux; focused editable single-line secure поля получают `ImePurpose::Password` без cursor area/текста/preedit (курсор подавляется и в `step_input`, и в Maliit/`state_information` для Password), непустой `Ime::Commit` идёт как `Key::Text` + `InputCause::ImeCommit`; остальные платформы/multiline без изменений. | реализовано в рабочем дереве (Compiled + Tested host: `input::host_events::ime` 28 passed, `secure_text` 23 passed, `rune-window` 130 passed, clippy без новых замечаний в изменённых файлах, ревью-замечания закрыты); без коммита/пина/RPM/эмулятора/T1 |

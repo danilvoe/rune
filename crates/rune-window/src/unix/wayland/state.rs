@@ -412,12 +412,18 @@ impl WaylandState {
                 for (&wid, win) in &self.windows {
                     let st = win.lock().unwrap();
                     if st.has_focus() && st.ime_allowed {
+                        // Password/secure fields must not publish a cursor rectangle to Maliit
+                        // (including a stale area kept from the previously focused field).
+                        let cursor = if st.ime_purpose == crate::window::ImePurpose::Password {
+                            None
+                        } else {
+                            st.ime_cursor_area
+                                .map(|(pos, size)| (pos.x, pos.y, size.width, size.height))
+                        };
                         next = Some(MaliitTarget {
                             window_id: wid,
                             purpose: st.ime_purpose,
-                            cursor: st
-                                .ime_cursor_area
-                                .map(|(pos, size)| (pos.x, pos.y, size.width, size.height)),
+                            cursor,
                             reset: maliit_resets.contains(&wid),
                         });
                         break;
