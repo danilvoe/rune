@@ -36,6 +36,14 @@ pub use rune_el::open_url::{HistoryAction, HistoryRequest, OpenUrlError};
 
 /// Opens `link` through the platform handler (or browser on web) and logs failures.
 #[doc(hidden)] pub fn open_system(link: &Link) -> Result<(), OpenUrlError> {
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    if crate::env::running_on_aurora() {
+        let opened = open_aurora_intent(&link.url, link.redact_logs);
+        if let Err(e) = &opened {
+            eprintln!("{}", format_failure_log(&link.url, link.redact_logs, e));
+        }
+        return opened;
+    }
     #[cfg(target_arch = "wasm32")]
     let opened = if link.same_tab {
         rune_host::platform::target_hooks::web_open_url_same_tab(&link.url)
@@ -56,11 +64,34 @@ pub use rune_el::open_url::{HistoryAction, HistoryRequest, OpenUrlError};
 /// Opens `link` on Unix desktop with an optional Wayland `XDG_ACTIVATION_TOKEN` and logs failures.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 #[doc(hidden)] pub fn open_system_with_token(link: &Link, token: Option<&str>) -> Result<(), OpenUrlError> {
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    if crate::env::running_on_aurora() {
+        let opened = open_aurora_intent(&link.url, link.redact_logs);
+        if let Err(e) = &opened {
+            eprintln!("{}", format_failure_log(&link.url, link.redact_logs, e));
+        }
+        return opened;
+    }
     let opened = wayland::open_xdg(&link.url, token);
     if let Err(e) = &opened {
         eprintln!("{}", format_failure_log(&link.url, link.redact_logs, e));
     }
     opened
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+fn open_aurora_intent(url: &str, redact_logs: bool) -> Result<(), OpenUrlError> {
+    const OPEN_URI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    let url = url.to_owned();
+    crate::platform::portal::spawn(move || {
+        if let Err(e) = crate::aurora_intent::invoke_open_uri(&url, OPEN_URI_TIMEOUT) {
+            eprintln!(
+                "{}",
+                format_failure_log(&url, redact_logs, &OpenUrlError::Failed(e))
+            );
+        }
+    })
+    .map_err(OpenUrlError::Failed)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -137,6 +168,10 @@ pub use rune_el::open_url::{HistoryAction, HistoryRequest, OpenUrlError};
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 #[doc(hidden)] pub fn open(url: &str) -> Result<(), OpenUrlError> {
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    if crate::env::running_on_aurora() {
+        return open_aurora_intent(url, false);
+    }
     wayland::open_xdg(url, None)
 }
 

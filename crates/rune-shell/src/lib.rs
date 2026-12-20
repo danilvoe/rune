@@ -24,6 +24,8 @@ extern crate rune_window as winit;
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub(crate) use rune_host::*;
 
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+pub(crate) mod aurora_intent;
 pub mod clipboard;
 #[cfg(feature = "desktop-shell")]
 pub mod credentials;

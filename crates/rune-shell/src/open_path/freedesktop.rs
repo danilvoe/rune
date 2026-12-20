@@ -21,6 +21,16 @@ fn run_linux_portal(request: PathRequest) {
     let resolved = resolve_path(&request.path);
     let display = resolved.display().to_string();
 
+    if crate::env::running_on_aurora() {
+        let result = aurora_uri(&resolved, request.action, resolved.is_dir())
+            .ok_or_else(|| "path cannot be encoded as a file URI".to_owned())
+            .and_then(|uri| crate::aurora_intent::invoke_open_uri(&uri, RPC_TIMEOUT));
+        if let Err(msg) = result {
+            eprintln!("rune: {verb}({display}): {msg}");
+        }
+        return;
+    }
+
     let conn = Connection::session_timeout(RPC_TIMEOUT).ok();
 
     match request.action {
@@ -75,6 +85,18 @@ fn run_linux_portal(request: PathRequest) {
             }
         }
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+pub(crate) fn aurora_uri(path: &Path, action: PathAction, is_dir: bool) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let target = match action {
+        PathAction::Open => path.to_path_buf(),
+        PathAction::Reveal if is_dir => path.to_path_buf(),
+        PathAction::Reveal => reveal_fallback_target(path),
+    };
+    file_uri_from_bytes(target.as_os_str().as_bytes())
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
