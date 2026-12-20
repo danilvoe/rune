@@ -206,6 +206,51 @@
   `wl_output.scale>=2`, 2× text scale и scale окна перемножатся — пересмотреть.
   Подробности — `../opencode/AURORA_HISTORY.md`, `../opencode/docs/aurora-desktop.md`.
 
+### Уже сделано (2026-12-20)
+
+- **Slug на CPU-only Авроры (коммит `c9cb91c9`):**
+  `rune-text::note_outlines_unavailable()` выставляет `OUTLINES=2`;
+  `rune-host/src/window/linux/cpu_frame.rs` вызывает её для терминального
+  CPU-only окна (`CpuFirst::Only` или `GpuJob::Failed`), а
+  `rune-host/src/window/linux/handover.rs` — при обоих переходах
+  `GpuJob::Failed` в `fail_gpu` (включая неудачный фоновый handover). На
+  Авроре `FontSmoothing::Slug.support()` теперь `No` (остальные outline-режимы
+  — `Fallback`), и opencode при `--text-renderer slug`/настройке Settings
+  фоллбэкает на `WindfoilChromium` вместо `NeedsGpu::SlugText` и
+  `give_up_surface`. Проверено на эмуляторе: в stderr
+  `text rendering: slug draws as WindfoilChromium: Slug draws on the GPU...`,
+  в trace `frame.first.presented`/`frame.first.cpu`, notes пусты; GPU-путь и
+  `rune-cpu-boot` не менялись. Ограничение: `OUTLINES` процесс-глобальный.
+- **Aurora `OpenURI` интенты (коммит `8059394c`):**
+  `rune-shell/src/aurora_intent.rs` (+ тесты) вызывает
+  `ru.omp.RuntimeManager.Intents1.InvokeIntent` (`sa{sv}a{sv}`,
+  `requestData["uri"]`, ответ не декодируется); `open_path/freedesktop.rs`
+  на Linux+Aurora до XDG portal открывает `file://`-URI (`Open`) или URI
+  каталога (`Reveal` — родитель для файла); `open_url.rs` вызывает интент
+  асинхронно (`portal::spawn`), обычный Linux/другие платформы не меняются.
+  В opencode `harness-log::reveal` на Linux+Авроре переведён на
+  `rune::reveal_path`. На эмуляторе `Export logs`/кнопка тоста доходят до
+  RuntimeManager (`InvokeIntent "OpenURI" QMap() QJsonObject({"uri":
+  "file:///home/defaultuser/Downloads"})`), `Permission denied` от `xdg-open`
+  исчез; фактическое открытие каталога не проверено (в образе 5.2.0.180 нет
+  `ru.auroraos.intentresolver`/файлового менеджера). Источник: `aurora-docs`
+  5.2.0 `standard_intents` (2026-12-20).
+- **Проверки на эмуляторе (2026-12-20):** copy/paste в UI приложения через
+  меню (Maliit видит скопированное, вставка своих данных работает; внешнее
+  чтение буфера probe-клиентом не подтверждено); live-диалог no-server на
+  360 pt без переполнения (`.flex_wrap()`); реальный `ElementShader` временным
+  плагином (`Only`: `cpu_first.degraded_paint`; `auto`: `needs_gpu` note
+  `ElementShader`); реальный `SlugText` воспроизведён и исправлен;
+  `Effect`/`NativeSurface` через штатный UI не воспроизводились.
+- **Changelog:** `changelog/unreleased/2026-12-20-aurora-cpu-only-slug-fallback.md`,
+  `2026-12-20-aurora-openuri-intents.md`.
+- **Проверки host:** `cargo test -p rune-shell --lib` — 36 passed;
+  `cargo check -p rune-shell`/`--no-default-features --features dbus`,
+  `cargo check -p rune-host`, `cargo check -p rune-text` (`text-full`,
+  `lite-api`, `text-system-core`) — OK; `cargo test -p rune --lib open_path`
+  — 31 passed, `open_url` — 77 passed; clippy новых замечаний нет;
+  `scripts/file-size.sh`/`folder-shape.sh` — errors 0.
+
 ## 2. Правила работы с форком (чтобы не ломать merge и desktop)
 
 - Патч аддитивный: при наличии `xdg_wm_base` поведение desktop Wayland
@@ -442,3 +487,6 @@
 | 2026-12-19 | F4-ограничения: на layout 360 pt в live-диалоге opencode «Сервер OpenCode не найден» текст третьей кнопки выходит за край (UI opencode); copy/paste в UI не проверен; второй/дочерние окна на wl_shell тоже открываются во весь экран; если `wl_output.scale>=2`, 2× text scale и scale окна перемножатся. | зафиксировано; устройство и UI opencode — отдельно |
 | 2026-12-19 | M1+ emulator x86_64 (без изменений форка Rune): `Permissions=Internet;UserDirs`, локальный детект Авроры в opencode `dirs.rs` с XDG-корнями в whitelisted `~/.local/share|.config|.cache/ru.lifeteo/opencode` (+ state) и пробросом sidecar, `opencode-cli` 2.6.3 в `/usr/libexec/ru.lifeteo.opencode/` + версия в `/usr/share/...`; на эмуляторе `/api/plugin` 200, проект в `~/Documents` создаётся, данные переживают перезапуск; `cargo check` с апстрим-пином — OK, `guardrails` 14/14. | сделано (Emulator x86_64 + host); устройство не проверялось; Bun CLI только x86_64 |
 | 2026-12-19 | F5: Maliit IME через peer-D-Bus (`org.maliit.server` → `/com/meego/inputmethod/inputcontext`), `rune-dbus::Connection::connect_peer_address`, `rune-window` мост с явной машиной состояний и pollable wake-каналами; на эмуляторе клавиатура/ввод/Backspace/скрытие по фокусу работают, `audb text "abc"` в поиске проектов отображается; пин opencode обновлён на `baca8d1e…`. | сделано (Compiled + Tested host; Emulator x86_64; коммит `baca8d1e` в ветке `aurora`, запушен); устройство/5.1.6 не проверялось; prompt draft-композера opencode не отрисовывался — исправлено 2026-12-19 в UI opencode (`session-view` `editor_frame`, не форк Rune) |
+| 2026-12-20 | CPU-only Slug: `note_outlines_unavailable()` для терминального CPU-only окна (`CpuFirst::Only`/`GpuJob::Failed`, включая `fail_gpu`), `FontSmoothing::Slug.support()` → `No`, opencode фоллбэкает на `WindfoilChromium`; реальный `SlugText` воспроизведён на эмуляторе (`--text-renderer slug`). | сделано (Compiled + Tested host; Emulator x86_64; коммит `c9cb91c9` в ветке `aurora`) |
+| 2026-12-20 | Aurora `OpenURI`: `rune-shell::aurora_intent` (`InvokeIntent`, `sa{sv}a{sv}`) для `open_path`/`reveal_path`/`open_url`, opencode `harness-log::reveal` → `rune::reveal_path`; обычный Linux не меняется. | сделано (Compiled + Tested host; Emulator x86_64: вызов доходит до RuntimeManager, но в образе нет intentresolver/файлового менеджера → `Operation failed`); коммит `8059394c` в ветке `aurora`; требуется проверка на устройстве |
+| 2026-12-20 | Реальные NeedsGpu-триггеры: `ElementShader` проверен временным плагином (`Only`: `degraded_paint`; `auto`: `needs_gpu=ElementShader`); `Effect`/`NativeSurface` через штатный UI недоступны (Office/browser sidecar не сконфигурированы, Egg отключён на CPU). | `ElementShader` проверено (Emulator); `Effect`/`NativeSurface` открыто |
