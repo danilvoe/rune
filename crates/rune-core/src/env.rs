@@ -36,12 +36,12 @@ pub fn flag(name: &str) -> bool {
 
 /// Returns `true` when `/etc/os-release` content declares Aurora OS (`ID=auroraos`), ignoring
 /// surrounding whitespace, matching quotes around the value, and comment lines without `=`.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn aurora_os_release(content: &str) -> bool {
     content.lines().any(|line| {
         let Some((key, value)) = line.split_once('=') else { return false; };
         key.trim() == "ID"
-            && value.trim().trim_matches(|c| c == '"' || c == '\'').eq("auroraos")
+            && value.trim().trim_matches(['"', '\'']).eq("auroraos")
     })
 }
 

@@ -337,6 +337,9 @@ pub mod cpu_first {
     #[path = "cpu_first_tests.rs"]
     mod tests;
     #[cfg(test)]
+    #[path = "cpu_first_aurora_tests.rs"]
+    mod aurora_tests;
+    #[cfg(test)]
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[doc(hidden)]
     #[path = "."]
