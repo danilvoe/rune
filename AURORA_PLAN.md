@@ -26,7 +26,7 @@
   `origin`
   перенастроен на `https://github.com/danilvoe/rune.git`; форк использует
   `opencode/aurora/Cargo.toml` и config-патч `packaging/aurora/build.sh`
-  (актуально закреплена ревизия `060c7caff9fbdfeffa1469702dfec713bd363206`
+  (актуально закреплена ревизия `b23ef826c80ad33bf7a29b7e3de8ce95368c19f2`
   ветки `aurora`, см. `../opencode/AURORA_FORK.md`).
   Текущий прогресс: F1–F5 закрыты в объёме host + Emulator x86_64 (F4:
   геометрия/масштаб окна, qt_surface_extension, меню/ввод; clipboard —
@@ -58,7 +58,7 @@
   `dev` → `avrora`. Все отличия фиксируются в
   `../opencode/AURORA_FORK.md`.
 - Кто использует: MVP-крейт `../opencode/aurora` (git-зависимость от форка
-  `https://github.com/danilvoe/rune.git`, ветка `aurora`, закреплённая ревизия `060c7caff9fbdfeffa1469702dfec713bd363206`,
+  `https://github.com/danilvoe/rune.git`, ветка `aurora`, закреплённая ревизия `b23ef826c80ad33bf7a29b7e3de8ce95368c19f2`,
   фичи `cpu-boot`, `text-full`, `embedded-sans`); реальный `opencode-desktop`
   через config-патч `[patch."https://github.com/anomalyco/rune"]` в
   `../opencode/packaging/aurora/build.sh` (x86_64, тот же форк/`rev`, без правки
@@ -535,8 +535,8 @@
       `packaging/aurora/build.sh`). Критерий: `aurora` содержит актуальный
       upstream, opencode собирается с новым пином (уровень Compiled/Tested
       host; RPM/эмулятор — по явной задаче оператора).
-- [x] **F9. Secure-IME на Авроре (реализовано в рабочем дереве 2026-12-20;
-      Compiled + Tested host; без коммита/пуша/пина).**
+- [x] **F9. Secure-IME на Авроре (закрыто 2026-12-20; Compiled + Tested host,
+      Emulator x86_64, Device TrustPhone T1).**
       Ранее при фокусе `SecretInput`/secure-поля `rune-host`
       (`crates/rune-host/src/input/host_events/ime.rs`,
       `ImeState::step_input`) отключал IME
@@ -581,11 +581,18 @@
       (недостающие тесты ветвей; `!on_aurora` short-circuit) — исправлены;
       повторное ревью подтвердило закрытие (плюс исправлено minor про
       состояние `clear()` в тесте; см. `opencode/AURORA_HISTORY.md`).
-      Осталось: коммит/пуш форка, бамп пина в `opencode`
-      (`aurora/Cargo.toml`, `aurora/Cargo.lock`, `packaging/aurora/build.sh`),
-      пересборка RPM и проверка на эмуляторе/TrustPhone T1/MVK-T2101 (по
-      явной задаче оператора). На хосте обычный Linux (`running_on_aurora()`
-      = false); Aurora-ветка покрыта тестами с явным `on_aurora=true`.
+      Коммит `b23ef826c80ad33bf7a29b7e3de8ce95368c19f2` запушен в
+      `origin/aurora`, пин поднят в `opencode/aurora/Cargo.toml`,
+      `opencode/aurora/Cargo.lock`, `opencode/packaging/aurora/build.sh`.
+      RPM x86_64 (`cb480edc…`) и aarch64 (`c5ab83ae…`) собраны, подписаны
+      test regular, `rpm-validator -p regular` OK; на эмуляторе
+      AuroraOS-5.2.0.180 и TrustPhone T1 (5.2.2.140) в поле «Пароль»
+      клавиатура остаётся видимой, `audb text "secret123"` → 9 bullets,
+      Backspace → 8 bullets (подробности — `../opencode/AURORA_HISTORY.md`,
+      `../opencode/packaging/aurora/README.md`). На хосте обычный Linux
+      (`running_on_aurora()` = false); Aurora-ветка покрыта тестами с явным
+      `on_aurora=true`. Открыто: MVK-T2101/5.1.6/armv7hl и удобство
+      позиционирования клавиатуры без cursor rectangle на 5.1.6.
 
 ### Замечания ревью 2026-12-19 (зафиксированы)
 
@@ -661,4 +668,4 @@
 | 2026-12-20 (продолжение 2) | Реальный `Effect` в release x86_64: сборка `opencode-desktop` с `OPENCODE_OFFICE_ENGINE_SOURCE` (dev-feed) и `TRUST=sha256:cefb5008…04617`, реальный office-engine `0.5.1-11` установлен приложением; UI открыл `demo.docx` (1 страница), `Only` → `cpu_first.degraded_paint` без `needs_gpu`, `Auto/gpu` → `notes.cpu_first.needs_gpu=Effect` (`office-page-0`), `gpu.window.failed`/три попытки. | проверено (Emulator x86_64 + сборка/RPM/валидатор; код форка не менялся); `Effect` закрыт, открыты F6 (устройства/Windows/OpenURI на файловом менеджере) и F7 |
 | 2026-12-20 | Модель форка Rune: тонкий **живой** форк от `anomalyco/rune` (ветка `aurora`) с синхронизацией `upstream/dev` при каждом бампе пина Rune в `opencode` (и минимум раз в месяц); отвязанный «полноценный» mainline отклонён — апстрим движется очень быстро (+673 коммита от базы `e0f37acc` за ~2 суток), а наш дифф невелик (19 коммитов, 49 файлов), т. е. отложенная синхронизация только дороже. Ритуал — §2, правило — корневой `AGENTS.md` §2.10, задача F8. | принято 2026-12-20; F8 открыта |
 | 2026-12-20 (техдолги) | `cpu_first_tests.rs` 997 → 939 строк: Aurora-тесты вынесены в `cpu_first_aurora_tests.rs`; `trim_matches` упрощён в `rune-core/src/env.rs`; `cfg_attr` у `aurora_os_release` заменён на `not(target_os = "linux")` (починил `wasm_target_tests`). | сделано (Compiled + Tested host: `window::cpu_first::` 35 passed, `rune-core` 406 passed/1 ignored, `file-size` errors 0); Windows-only `handover_tests.rs` остаётся открыт |
-| 2026-12-20 (F9) | Aurora secure-IME: `aurora_secure.rs` + `ImeStepInput.secure_password` + `ime_core_with_aurora` + `commit_secure_text` на Linux; focused editable single-line secure поля получают `ImePurpose::Password` без cursor area/текста/preedit (курсор подавляется и в `step_input`, и в Maliit/`state_information` для Password), непустой `Ime::Commit` идёт как `Key::Text` + `InputCause::ImeCommit`; остальные платформы/multiline без изменений. | реализовано в рабочем дереве (Compiled + Tested host: `input::host_events::ime` 28 passed, `secure_text` 23 passed, `rune-window` 130 passed, clippy без новых замечаний в изменённых файлах, ревью-замечания закрыты); без коммита/пина/RPM/эмулятора/T1 |
+| 2026-12-20 (F9) | Aurora secure-IME: `aurora_secure.rs` + `ImeStepInput.secure_password` + `ime_core_with_aurora` + `commit_secure_text` на Linux; focused editable single-line secure поля получают `ImePurpose::Password` без cursor area/текста/preedit (курсор подавляется и в `step_input`, и в Maliit/`state_information` для Password), непустой `Ime::Commit` идёт как `Key::Text` + `InputCause::ImeCommit`; остальные платформы/multiline без изменений. | закрыто 2026-12-20 (Compiled + Tested host: `input::host_events::ime` 28 passed, `secure_text` 23 passed, `rune-window` 130 passed, clippy без новых замечаний, ревью-замечания закрыты; Emulator x86_64 + Device T1: 9 bullets/8 bullets Backspace; коммит `b23ef826`, запушен, пин поднят; RPM x86_64/aarch64 OK); MVK-T2101/5.1.6 не проверялся |
