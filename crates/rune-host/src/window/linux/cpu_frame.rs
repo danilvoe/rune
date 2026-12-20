@@ -155,6 +155,9 @@ impl Host {
         let Some(frames) = Frames::new(&window, size, want_alpha) else { return Err((window, a11y, wayland_transient)) };
         let has_alpha = frames.has_alpha();
         crate::render::cpu_boot::attach_text(&mut self.app.rt_mut().text.atlas);
+        if self.effective_cpu_first() == crate::CpuFirst::Only || matches!(job, GpuJob::Failed) {
+            crate::text::note_outlines_unavailable();
+        }
         let cpu = Cpu { frames, painter: CpuPainter::new(crate::window::cpu_first::painter_threads()), radius: 0., needs_gpu_log: NeedsGpuLogGate::default() };
         crate::marks::mark("cpu.side");
         let actual_transparent = self.options.transparent && has_alpha;

@@ -601,6 +601,7 @@ impl Host {
         if matches!(crate::window::host::gpu_loss::decide_handover_failure(policy, tries, TRIES), crate::window::host::gpu_loss::HandoverFailureAction::LatchTerminal) {
             if let Some(w) = self.win.as_mut() && let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
                 *job = GpuJob::Failed;
+                crate::text::note_outlines_unavailable();
             }
             self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::InitFailed, why);
             return;
@@ -620,6 +621,9 @@ impl Host {
         let Some(w) = self.win.as_mut() else { return };
         if let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
             *job = if !permanently_failed { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };
+            if permanently_failed {
+                crate::text::note_outlines_unavailable();
+            }
         }
         // If `tries >= TRIES` while `!w.first_frame.ready()`, the redraw requested below lets
         // `draw_cpu` paint degraded frame 1 when allowed, or call `give_up_surface` if frame 1

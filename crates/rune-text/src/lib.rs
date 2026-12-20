@@ -81,6 +81,14 @@ pub use exports::*;
 #[cfg(all(not(feature = "text-full"), feature = "lite-api"))]
 pub use lite_api::*;
 
+/// Marks the GPU outline shader as unavailable, so `FontSmoothing::support` reports `Slug` as
+/// unsupported and outline-drawn modes as CPU fallbacks (used by terminal CPU-only windows).
+#[doc(hidden)]
+pub fn note_outlines_unavailable() {
+    #[cfg(any(feature = "text-full", feature = "lite-api"))]
+    rune_text_types::raster::set_outlines_state(2);
+}
+
 #[cfg(feature = "text-system-core")]
 pub use system_text::GlyphMask;
 #[cfg(feature = "text-system-core")]
