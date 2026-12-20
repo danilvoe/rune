@@ -376,7 +376,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let put = Put::from_plan(upload, owed);
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
         // winit asks the compositor for the next frame's time with what is committed now.
-        let armed = owed || !plan.is_empty();
+        let armed = owed || !plan.is_empty() || cpu.frames.commits_empty();
         if armed { l.window.pre_present_notify(); }
         let sent = cpu.frames.present(put);
         if armed && !sent { l.window.cancel_present_notify(); l.window.request_redraw(); }

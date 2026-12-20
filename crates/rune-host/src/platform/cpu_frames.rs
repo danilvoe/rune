@@ -291,6 +291,21 @@ impl Frames {
         }
     }
 
+    /// Whether an empty `put` still commits the unchanged frame (Aurora OS `wl_shell` after the
+    /// first committed frame needs the commit as its configure acknowledgement).
+    #[doc(hidden)] pub fn commits_empty(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Frames::Wayland(frames) => frames.commits_empty(),
+            #[cfg(all(target_os = "linux", feature = "x11"))]
+            Frames::X11(_) => false,
+            #[cfg(target_os = "macos")]
+            Frames::MacOs(_) => false,
+            #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
+            Frames::Fake(_) => false,
+        }
+    }
+
     /// Sends what `put` says of the frame `begin`'s buffer now holds. True when something went.
     #[doc(hidden)] pub fn present(&mut self, put: Put<'_>) -> bool {
         match self {

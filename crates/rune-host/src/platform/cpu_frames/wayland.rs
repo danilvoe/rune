@@ -47,6 +47,13 @@ const SYNCOBJ: &str = "wp_linux_drm_syncobj_manager_v1";
     made: u32,
     /// The compositor has explicit synchronization (`wp_linux_drm_syncobj_manager_v1`).
     explicit_sync: bool,
+    /// Aurora OS's Lipstick home screen with the additive `wl_shell` path (no `xdg_wm_base`):
+    /// it treats the client's surface `redraw` signal as the wl-shell configure acknowledgement,
+    /// so a configure that arrives after the first frame needs one more buffer commit even when
+    /// the pixels did not change.
+    aurora_wl_shell: bool,
+    /// At least one frame was committed to this pool since it was made.
+    committed: bool,
     dead: bool,
 }
 
@@ -299,6 +306,11 @@ impl Frames {
         let (globals, queue) = registry_queue_init::<State>(&conn).ok()?;
         let shm = globals.bind::<WlShm, _, _>(&queue.handle(), 1..=1, ()).ok()?;
         let explicit_sync = globals.contents().with_list(|list| list.iter().any(|global| global.interface == SYNCOBJ));
+        let aurora_wl_shell = rune_core::env::running_on_aurora()
+            && globals.contents().with_list(|list| {
+                list.iter().any(|global| global.interface == "wl_shell")
+                    && !list.iter().any(|global| global.interface == "xdg_wm_base")
+            });
         // SAFETY: the pointer is the live `wl_surface` proxy winit created for this window, and
         // the window keeps these frames no longer than itself.
         let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.cast()) }.ok()?;
@@ -316,6 +328,8 @@ impl Frames {
             pool: None,
             made: 0,
             explicit_sync,
+            aurora_wl_shell,
+            committed: false,
             dead: false,
         };
         frames.pool = frames.new_pool(size);
@@ -372,6 +386,7 @@ impl Frames {
         let size = (size.0.max(1), size.1.max(1));
         if self.pool.as_ref().is_none_or(|p| p.size != size) {
             self.pool = None;
+            self.committed = false;
             self.pool = self.new_pool(size);
         }
         let (format, handle) = (self.format, self.queue.handle());
@@ -414,6 +429,14 @@ impl Frames {
         self.pool.as_ref().filter(|p| p.slots.latest().is_some()).map(|p| p.size)
     }
 
+    /// Whether a present with an empty `Put` commits the unchanged frame (Aurora wl-shell after
+    /// the first committed frame). The caller arms the frame callback for such a present too.
+    #[doc(hidden)] pub fn commits_empty(&self) -> bool {
+        self.aurora_wl_shell
+            && self.committed
+            && self.pool.as_ref().is_some_and(|p| p.slots.latest().is_some())
+    }
+
     #[doc(hidden)] pub fn present(&mut self, put: Put<'_>) -> bool {
         if self.is_dead() {
             self.dead = true;
@@ -422,6 +445,23 @@ impl Frames {
         let Some(pool) = self.pool.as_mut() else { return false };
         let Some(at) = pool.painting.take() else { return false };
         if put.is_empty() {
+            // On Aurora's wl-shell path `begin` painted (or copied) the unchanged frame into slot
+            // `at`, but skipping the commit leaves Lipstick waiting for a `redraw` after it sent
+            // `wl_shell_surface.configure` and keeps its splash screen over the window. Commit the
+            // unchanged slot so the configure handshake finishes; other compositors keep skipping
+            // empty frames.
+            if self.aurora_wl_shell && self.committed {
+                self.surface.attach(Some(&pool.buffers[at]), 0, 0);
+                if self.surface.version() >= 4 {
+                    self.surface.damage_buffer(0, 0, 1, 1);
+                } else {
+                    self.surface.damage(0, 0, 1, 1);
+                }
+                self.surface.commit();
+                let flush_err = self.conn.flush().err();
+                let last_err = self.conn.backend().last_error();
+                return finish_present(&mut pool.slots, at, put, flush_err.as_ref(), last_err.as_ref());
+            }
             pool.slots.painted(at);
             return false;
         }
@@ -437,7 +477,9 @@ impl Frames {
         self.surface.commit();
         let flush_err = self.conn.flush().err();
         let last_err = self.conn.backend().last_error();
-        finish_present(&mut pool.slots, at, put, flush_err.as_ref(), last_err.as_ref())
+        let sent = finish_present(&mut pool.slots, at, put, flush_err.as_ref(), last_err.as_ref());
+        if sent { self.committed = true; }
+        sent
     }
 
     #[doc(hidden)] pub fn commit(&self) {
