@@ -869,11 +869,12 @@ mod tests {
     #[test]
     fn keyboard_inset_hidden_or_empty_is_zero() {
         assert_eq!(keyboard_inset_from_area(1600, None), 0.0);
-        assert_eq!(keyboard_inset_from_area(1600, Some((0, 0, 720, 600))), 0.0);
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, 0, 0, 0))), 0.0);
         assert_eq!(keyboard_inset_from_area(1600, Some((0, 1000, 0, 600))), 0.0);
         assert_eq!(keyboard_inset_from_area(1600, Some((0, 1000, -1, 600))), 0.0);
         assert_eq!(keyboard_inset_from_area(1600, Some((0, 1000, 720, 0))), 0.0);
         assert_eq!(keyboard_inset_from_area(1600, Some((0, 1000, 720, -5))), 0.0);
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, -1, 720, 600))), 0.0);
     }
 
     #[test]
@@ -881,12 +882,19 @@ mod tests {
         assert_eq!(keyboard_inset_from_area(1600, Some((0, 1600, 720, 600))), 0.0);
         assert_eq!(keyboard_inset_from_area(1600, Some((0, 1700, 720, 600))), 0.0);
         assert_eq!(keyboard_inset_from_area(0, Some((0, 1, 720, 600))), 0.0);
+        assert_eq!(keyboard_inset_from_area(0, Some((0, 0, 720, 600))), 0.0);
     }
 
     #[test]
     fn keyboard_inset_matches_area_top_above_bottom_edge() {
         assert_eq!(keyboard_inset_from_area(1600, Some((0, 1000, 720, 600))), 600.0);
         assert_eq!(keyboard_inset_from_area(720, Some((0, 300, 720, 420))), 420.0);
+    }
+
+    #[test]
+    fn keyboard_inset_height_only_area_anchors_from_bottom() {
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, 0, 720, 536))), 536.0);
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, 0, 720, 2000))), 1600.0);
     }
 
     #[test]

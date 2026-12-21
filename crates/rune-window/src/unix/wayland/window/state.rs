@@ -146,18 +146,30 @@ pub(crate) struct FrameCallbackData {
     pub(crate) callback_id: u64,
 }
 
-/// Converts Maliit's screen-space input-method area to a logical keyboard inset from the bottom
-/// edge of a full-screen Aurora window.
+/// Converts a Maliit input-method area to a logical keyboard inset from the bottom edge of a
+/// full-screen Aurora window.
+///
+/// Maliit reports the keyboard either as a window-space rectangle whose `y` is the keyboard's
+/// top edge (for example `(0, 1129, 720, 471)` at 1600 px tall) or, on Aurora 5.2.2, as a
+/// height-only `(0, 0, width, height)` rectangle anchored at the bottom. An empty rectangle
+/// (`width <= 0` or `height <= 0`, including the `(0, 0, 0, 0)` hide notification) means no
+/// inset.
 #[cfg_attr(not(feature = "wayland-full"), allow(dead_code))]
 pub(crate) fn keyboard_inset_from_area(
     window_height_logical: u32,
     area: Option<(i32, i32, i32, i32)>,
 ) -> f32 {
     let Some((_x, y, width, height)) = area else { return 0.0 };
-    if width <= 0 || height <= 0 || y <= 0 || i64::from(y) >= i64::from(window_height_logical) {
+    if width <= 0 || height <= 0 || window_height_logical == 0 {
         return 0.0;
     }
     let window_height = window_height_logical as f32;
+    if y == 0 {
+        return (height as f32).clamp(0.0, window_height);
+    }
+    if y < 0 || i64::from(y) >= i64::from(window_height_logical) {
+        return 0.0;
+    }
     (window_height - y as f32).clamp(0.0, window_height)
 }
 
