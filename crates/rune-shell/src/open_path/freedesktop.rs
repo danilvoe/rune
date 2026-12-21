@@ -1,7 +1,7 @@
 use std::path::Path;
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-use super::file_uri_from_bytes;
+use super::{file_uri_from_bytes, percent_encode_path_bytes};
 use super::{OpenPathError, OpenWithReply, OpenWithRequest, PathAction, PathRequest, resolve_path, reveal_fallback_target, spawn_application, xdg_open_arg};
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -87,6 +87,11 @@ fn run_linux_portal(request: PathRequest) {
     }
 }
 
+/// Aurora file manager URI scheme that opens a directory; its QML `OpenURI` handler decodes the
+/// percent-encoded absolute path after `?`.
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+const AURORA_FILEMANAGER_OPEN_DIRECTORY: &str = "aurora-ru.omp.filemanager:openDirectory?";
+
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 pub(crate) fn aurora_uri(path: &Path, action: PathAction, is_dir: bool) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
@@ -96,7 +101,21 @@ pub(crate) fn aurora_uri(path: &Path, action: PathAction, is_dir: bool) -> Optio
         PathAction::Reveal if is_dir => path.to_path_buf(),
         PathAction::Reveal => reveal_fallback_target(path),
     };
-    file_uri_from_bytes(target.as_os_str().as_bytes())
+    // Reveal of a file targets its parent directory, so both reveal and open of a directory
+    // must use the file manager's openDirectory URI; only opening a file stays file://.
+    let target_is_dir = is_dir || matches!(action, PathAction::Reveal);
+    let bytes = target.as_os_str().as_bytes();
+    if target_is_dir {
+        if !bytes.starts_with(b"/") || bytes.contains(&0) {
+            return None;
+        }
+        let encoded = percent_encode_path_bytes(bytes);
+        let mut out = String::with_capacity(AURORA_FILEMANAGER_OPEN_DIRECTORY.len() + encoded.len());
+        out.push_str(AURORA_FILEMANAGER_OPEN_DIRECTORY);
+        out.push_str(&encoded);
+        return Some(out);
+    }
+    file_uri_from_bytes(bytes)
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
