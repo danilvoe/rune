@@ -2,6 +2,7 @@
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[doc(hidden)] pub mod activation;
 #[doc(hidden)] pub mod app_icon;
+#[doc(hidden)] pub mod aurora_safe_area;
 #[doc(hidden)] pub mod caret_blink;
 #[cfg(any(target_os = "linux", target_os = "macos", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 #[doc(hidden)] pub mod cpu_frames;

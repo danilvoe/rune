@@ -116,6 +116,8 @@ fn place_chrome_for(window: &Window, chrome: Chrome, state: full_screen::State) 
     #[cfg(not(target_os = "macos"))]
     let top = 0.0;
     rt.set_chrome_insets(crate::ChromeInsets::new(left, right, height).with_top(top));
+    #[cfg(target_os = "linux")]
+    crate::platform::aurora_safe_area::sync(rt, scale);
     rt.set_caption(caption);
     rt.set_maximized(w.is_maximized());
     rt.set_full_screen(full_screen);

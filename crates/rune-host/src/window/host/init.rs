@@ -576,6 +576,8 @@ impl Host {
         let shortcuts_proxy = live_proxy.clone();
         {
             let rt = app.rt_mut();
+            #[cfg(target_os = "linux")]
+            crate::platform::aurora_safe_area::preload();
             crate::input::host_events::refresh_accessibility_preferences(rt);
             let accent_dark = crate::platform::accent::initial_dark(args.theme.as_deref());
             crate::platform::accent::watch_for_scheme(color_scheme, accent_dark);
