@@ -14,8 +14,11 @@
 - Каталог: `rune-aurora/` — локальный клон форка
   [`danilvoe/rune`](https://github.com/danilvoe/rune.git) рядом с
   `opencode/` (вне git-репозитория `opencode`).
-- База: `e0f37acc7267c784780ba8839719d49ec5fa2c67` (совпадает с пином
-  `anomalyco/rune` в `opencode/packages/desktop/Cargo.toml`).
+- Исходная база форка: `e0f37acc7267c784780ba8839719d49ec5fa2c67` (совпадает с пином
+  `anomalyco/rune` в `opencode/packages/desktop/Cargo.toml`, который не меняется).
+  **Синхронизация F8 (2026-12-21):** `upstream/dev` = `cec2f02444` (+1043 коммита
+  от `e0f37acc7267`), merge в `aurora` — `dd132fe741`; аврорский diff поверх
+  `upstream/dev` — 62 файла, +3824/−245.
 - Рабочая ветка форка: **`aurora`** (база `e0f37acc7267` от `anomalyco/rune`,
   ветка создана и запушена в форк `danilvoe/rune` 2026-12-19). Коммиты
   ветки: `98b49f21` (wl_shell), `61754083` (F2/F3), `62276728` (AURORA_PLAN),
@@ -26,8 +29,8 @@
   `origin`
   перенастроен на `https://github.com/danilvoe/rune.git`; форк использует
   `opencode/aurora/Cargo.toml` и config-патч `packaging/aurora/build.sh`
-  (актуально закреплена ревизия `6a3472cc0120e0d77a44a18d697bc9731bbfcbba`
-  ветки `aurora`, см. `../opencode/AURORA_FORK.md`).
+  (актуально закреплена ревизия `dd132fe741b78304c1f6a14ef9cd975c38f4609d`
+  ветки `aurora` — F8, см. `../opencode/AURORA_FORK.md`).
   Текущий прогресс: F1–F5 закрыты в объёме host + Emulator x86_64 (F4:
   геометрия/масштаб окна, qt_surface_extension, меню/ввод; clipboard —
   частично, см. F4; F5: Maliit IME, клавиатура/ввод/Backspace/скрытие по
@@ -35,7 +38,9 @@
   закрыты `Permissions=Internet;UserDirs`, XDG-пути песочницы и встроенный
   `opencode-cli` 2.6.3 (локальный сервер, `/api/plugin` 200, данные
   сохраняются); F6: armv7hl-реальный desktop собран 2026-12-20 (остаются
-  MVK-T2101 Device, внешний сервер/SSH/OpenURI/сессия), открыта F7 (гигиена);
+  MVK-T2101 Device, внешний сервер/SSH/OpenURI/сессия); F7 (гигиена) и
+  **F8 (синхронизация с `upstream/dev` `cec2f02444`, merge `dd132fe741`,
+  2026-12-21; Compiled + Tested host)** закрыты;
   нецелевые платформы (Windows/macOS/обычный
   Linux/wasm/мобильные) в объём порта не входят — цель только ОС Аврора
   (`../AGENTS.md` §1); prompt-текст композера opencode исправлен в UI opencode
@@ -60,7 +65,7 @@
   `dev` → `avrora`. Все отличия фиксируются в
   `../opencode/AURORA_FORK.md`.
 - Кто использует: MVP-крейт `../opencode/aurora` (git-зависимость от форка
-  `https://github.com/danilvoe/rune.git`, ветка `aurora`, закреплённая ревизия `6a3472cc0120e0d77a44a18d697bc9731bbfcbba`,
+  `https://github.com/danilvoe/rune.git`, ветка `aurora`, закреплённая ревизия `dd132fe741b78304c1f6a14ef9cd975c38f4609d`,
   фичи `cpu-boot`, `text-full`, `embedded-sans`); реальный `opencode-desktop`
   через config-патч `[patch."https://github.com/anomalyco/rune"]` в
   `../opencode/packaging/aurora/build.sh` (x86_64, тот же форк/`rev`, без правки
@@ -312,18 +317,20 @@
   результатах — `../opencode/AURORA_HISTORY.md`; не полагаться на историю
   чата.
 
-### Синхронизация с апстримом и границы форка (обновлено 2026-12-20)
+### Синхронизация с апстримом и границы форка (обновлено 2026-12-21, F8)
 
 - **Модель:** тонкий живой форк от `anomalyco/rune` (ветка `aurora`), а не
-  отвязанный «полноценный» mainline. Обоснование: апстрим очень активен
-  (`dev` `6778d546…` на 2026-12-20 — +673 коммита от базы `e0f37acc…` за
-  ~2 суток), наш дифф невелик (19 коммитов, 49 файлов, +3320/−339; почти всё —
-  новые модули), пересечение с апстримом пока точечное; отвязанный форк не
-  убирает конфликты, а откладывает и удорожает их.
+  отвязанный «полноценный» mainline. Обоснование: апстрим очень активен;
+  на 2026-12-21 `upstream/dev` = `cec2f02444…` (+1043 коммита от базы
+  `e0f37acc…` за ~3 суток). После F8 аврорский diff поверх апстрима — 62 файла,
+  +3824/−245 (почти всё — отдельные модули `aurora*.rs`, `maliit/`,
+  `aurora_intent.rs`), отвязанный форк не убирает конфликты, а откладывает и
+  удорожает их.
 - **Remotes:** `origin` = `https://github.com/danilvoe/rune.git` (форк,
   ветка `aurora`), `upstream` = `https://github.com/anomalyco/rune.git`
-  (если remote ещё нет — добавить локально: `git remote add upstream …`).
-  База форка и закреплённая ревизия фиксируются ниже и в
+  (добавлен локально 2026-12-21; при необходимости `git remote add upstream …`).
+  База синхронизации (`upstream/dev` `cec2f02444`), merge-коммит `aurora`
+  (`dd132fe741`) и закреплённая ревизия фиксируются ниже и в
   `../opencode/AURORA_FORK.md`.
 - **Порядок и заморозка:** синхронизацию не смешивать с функциональными
   правками. Сначала закрываются активные задачи форка/порта (F6, F7) и
@@ -505,7 +512,7 @@
       `terminal/build.rs` → `arm-linux-gnueabihf.2.31`; в форке `6a3472cc`
       `rune-media-surface` arm32 `fd_len`/`dev_ino`; RPM без `opencode-cli`,
       т.к. Bun CLI для armv7hl не собирается); Device-проверка на MVK-T2101
-      не выполнялась — устройство 192.168.2.45 было недоступно по сети.
+      не выполнялась — устройство MVK-T2101 было недоступно по сети.
       `aarch64` (TrustPhone T1, Aurora 5.2.2.140) собран и проверен на уровне
       Device 2026-12-20: тулчейн 1.99.1 + rustup-target, cross-образ Ubuntu
       22.04/GCC 12 (glibc 2.35 ≤ 2.38), без sysroot Platform SDK (Rune dlopen
@@ -524,29 +531,46 @@
       (`--private-bin` скрывает `/usr/bin/ssh`); создание сессии на внешнем
       сервере с провайдером; UI-мелочи. Windows-only тест — нецелевая
       платформа, вне объёма порта.
-- [ ] **F7. Гигиена форка/апстрима:** при добавлении кода — changelog в
+- [x] **F7. Гигиена форка/апстрима (закрыто 2026-12-20):** при добавлении кода — changelog в
       `changelog/unreleased/`, обновление комментариев/счётчиков, прогон
       `cargo check`/`cargo test` затронутых крейтов, проверка
       `scripts/file-size.sh`/`scripts/folder-shape.sh` при необходимости,
       `git diff` без личных путей/секретов.
-- [ ] **F8. Синхронизация форка с актуальным upstream (открыто 2026-12-20;
-      после F6/F7, отдельным этапом).** Ветка `aurora` стоит на базе
-      `e0f37acc7267…`; апстрим `anomalyco/rune`
-      `dev` на 2026-12-20 — `6778d54658a7…` (+673 коммита к базе).
-      Не смешивать с функциональными правками: сначала закрыть F6/F7 на
-      текущей базе, затем выполнить F8 с заморозкой правок в `aurora` и
-      `opencode` (если только оставшиеся правки не затрагивают крупно
-      горячие файлы Wayland — тогда пересмотреть порядок и сделать F8
-      раньше). По ритуалу из §2 «Синхронизация с апстримом»: влить
-      `upstream/dev` в
-      `aurora`, разрешить конфликты (ожидаемые точки: `rune-window/Cargo.toml`,
-      `unix/wayland/{event_loop,state}.rs`), прогнать host-проверки
-      затронутых крейтов и `scripts/file-size.sh`, обновить базу/дату здесь и
-      в `../opencode/AURORA_FORK.md`, обновить пин форка в трёх файлах
-      `opencode` (`aurora/Cargo.toml`, `aurora/Cargo.lock`,
-      `packaging/aurora/build.sh`). Критерий: `aurora` содержит актуальный
-      upstream, opencode собирается с новым пином (уровень Compiled/Tested
-      host; RPM/эмулятор — по явной задаче оператора).
+- [x] **F8. Синхронизация форка с актуальным upstream (закрыто 2026-12-21;
+      Compiled + Tested host).** `git fetch upstream`, merge `upstream/dev`
+      (`cec2f02444`, +1043 коммита от `e0f37acc…`) в `aurora` —
+      merge-коммит `dd132fe741` (запушен в `origin/aurora`). Конфликты
+      (7 файлов): `rune-host` `ime.rs` (upstream
+      `rt.focused_ime_is_secure()`, сохранены `secure_password`/Aurora
+      secure-IME), `cpu_first.rs` (принята новая политика upstream
+      `Only + Policy::Automatic`: degradable non-`NativeSurface` →
+      `PaintDegraded`, hard/`NativeSurface` → `GpuUnavailable`; она перекрывает
+      прежнюю F2-правку на Авроре, где дефолт `Auto -> Only` при
+      `Policy::Automatic`; Aurora-хелперы `resolve_with_aurora`/
+      `resolve_effective`/`aurora_os_release` сохранены), `cpu_first_tests.rs`
+      и `win32/handover_tests.rs` (upstream-версии), `src/window/mod.rs`
+      (upstream-shim; Aurora-тесты смонтированы в
+      `tests/facade_shim/window_cpu_first.rs`), `unix/wayland/event_loop.rs`
+      и `state.rs` (Maliit перенесён на `WaylandEventLoopCore::poll_once(state)`
+      и `sync_dirty_window_state_into`; перенос `impl WaylandWindow` в
+      `window/mod.rs` выполнен как в upstream с Option-адаптациями).
+      Проверки host: `cargo check` `rune-host`, `rune-window`
+      (`wayland,wayland-dlopen` и `wayland-core`), `rune-wayland`, `rune-shell`
+      (вкл. `--no-default-features`), `rune-dbus`, `rune --lib`;
+      `cargo test -p rune-wayland` 16 passed, `rune-window --lib` 144 passed,
+      `rune-dbus` 36 passed, `rune-shell` 49 passed (+ `aurora_intent` 5),
+      `rune --test host_app_input host_events::ime` 28 passed,
+      `rune --test window_core cpu_first` 39 passed, `aurora_tests` 4 passed,
+      `missing_cpu_boot` 3 passed, `dispatch_env` 7 passed/1 ignored,
+      `platform_desktop text_scale` 18 passed; `scripts/file-size.sh` errors 0;
+      независимое ревью — без содержательных находок (blocker со staged
+      `facade_shim` и minor с переносом `impl WaylandWindow` закрыты).
+      Оговорка: полный `window_core` на upstream содержит 1 пре-существующий
+      провал (`apply_unix_app_id_sets_winit_name_with_window_precedence_and_process_fallback`,
+      ждёт старый Debug-формат `general:` вместо `general_name:`; файл
+      побайтно совпадает с `upstream/dev` и не входит в аврорский diff).
+      Пин в `opencode` обновлён на `dd132fe741…`; RPM/эмулятор/устройство не
+      пересобирались (уровень Compiled + Tested host).
 - [x] **F9. Secure-IME на Авроре (закрыто 2026-12-20; Compiled + Tested host,
       Emulator x86_64, Device TrustPhone T1).**
       Ранее при фокусе `SecretInput`/secure-поля `rune-host`
@@ -684,3 +708,4 @@
 | 2026-12-20 (техдолги) | `cpu_first_tests.rs` 997 → 939 строк: Aurora-тесты вынесены в `cpu_first_aurora_tests.rs`; `trim_matches` упрощён в `rune-core/src/env.rs`; `cfg_attr` у `aurora_os_release` заменён на `not(target_os = "linux")` (починил `wasm_target_tests`). | сделано (Compiled + Tested host: `window::cpu_first::` 35 passed, `rune-core` 406 passed/1 ignored, `file-size` errors 0); Windows-only `handover_tests.rs` — нецелевая платформа, вне объёма порта |
 | 2026-12-20 (F9) | Aurora secure-IME: `aurora_secure.rs` + `ImeStepInput.secure_password` + `ime_core_with_aurora` + `commit_secure_text` на Linux; focused editable single-line secure поля получают `ImePurpose::Password` без cursor area/текста/preedit (курсор подавляется и в `step_input`, и в Maliit/`state_information` для Password), непустой `Ime::Commit` идёт как `Key::Text` + `InputCause::ImeCommit`; остальные платформы/multiline без изменений. | закрыто 2026-12-20 (Compiled + Tested host: `input::host_events::ime` 28 passed, `secure_text` 23 passed, `rune-window` 130 passed, clippy без новых замечаний, ревью-замечания закрыты; Emulator x86_64 + Device T1: 9 bullets/8 bullets Backspace; коммит `b23ef826`, запушен, пин поднят; RPM x86_64/aarch64 OK); MVK-T2101/5.1.6 не проверялся |
 | 2026-12-20 (F6) | Целевая платформа порта — только ОС Аврора (нецелевые платформы и Windows-тест вне объёма, `../AGENTS.md` §1). armv7hl: `rune-media-surface` `fd_len`/`dev_ino` приведены к `i64`/`u64` для 32-битного ARM (коммит `6a3472cc`, запушен; пин поднят на `6a3472cc…`); реальный `opencode-desktop` для armv7hl собран через `packaging/aurora/Dockerfile.armv7hl` + `Cross.toml` + `terminal/build.rs` (RPM без CLI, ELF32/GLIBC 2.35/без `libatomic`/`main`, test regular, валидатор OK); TLS через OS root store + `/etc/hosts`, pairing QR (эмулятор) и отказ самоподписанного TLS (T1) проверены. | сделано 2026-12-20 (Compiled host/armv7 + RPM, Emulator, Device T1); MVK-T2101 был недоступен по сети — остаётся Device-проверка; SSH-плагин/OpenURI каталога/создание сессии с провайдером открыты |
+| 2026-12-21 (F8) | Синхронизация форка: `upstream/dev` `cec2f02444` (+1043 коммита от `e0f37acc…`) влит в `aurora` merge-коммитом `dd132fe741`; 7 конфликтов разрешены в пользу upstream с сохранением Aurora F2–F5/F9/OpenURI/armv7hl (новая upstream-политика `Only + Automatic` перекрывает прежнюю F2-локу; `focused_ime_is_secure` + Aurora `secure_password`; Maliit на `sync_dirty_window_state_into`/`poll_once(state)`; `impl WaylandWindow` в `window/mod.rs` как в upstream). | закрыто 2026-12-21 (Compiled + Tested host: check `rune-host`/`rune-window` (wayland,wayland-dlopen/wayland-core)/`rune-wayland`/`rune-shell`/`rune-dbus`/`rune`; тесты 16/144/36/49+5/28/39+4/3/7+1i/18 passed; `file-size` errors 0; независимое ревью OK; 1 пре-существующий upstream-провал `window_core` вне diff); пин `opencode` → `dd132fe741…`; RPM/эмулятор/устройство не пересобирались |
