@@ -157,7 +157,7 @@ fn get_key_maps_letters_to_keyboard_input() {
 }
 
 #[test]
-fn hide_then_same_target_sync_res_show() {
+fn hide_then_same_target_sync_keeps_keyboard_hidden() {
     let mut machine = MaliitMachine::new();
     let _ = machine.step(InputEvent::Sync(Some(target(1, None))));
     let hidden = machine.step(InputEvent::Hide);
@@ -168,7 +168,86 @@ fn hide_then_same_target_sync_res_show() {
     let again = machine.step(InputEvent::Hide);
     assert!(events(&again).is_empty(), "repeated hide must not emit Disabled twice");
     let effects = machine.step(InputEvent::Sync(Some(target(1, None))));
+    assert!(
+        !effects.iter().any(|e| matches!(
+            e,
+            Effect::Call(ServerCall::Show) | Effect::Event(_, WindowEvent::Ime(Ime::Enabled))
+        )),
+        "routine sync must not re-show a server-hidden keyboard: {effects:?}"
+    );
+}
+
+#[test]
+fn hide_then_none_sync_deactivates_before_refocus() {
+    let mut machine = MaliitMachine::new();
+    let _ = machine.step(InputEvent::Sync(Some(target(1, None))));
+    let _ = machine.step(InputEvent::Hide);
+    let deactivated = machine.step(InputEvent::Sync(None));
+    assert!(!machine.is_active());
+    assert!(!deactivated.iter().any(|e| matches!(e, Effect::Call(ServerCall::Show))));
+    let effects = machine.step(InputEvent::Sync(Some(target(1, None))));
+    assert!(matches!(effects[0], Effect::Call(ServerCall::Activate)));
     assert!(effects.iter().any(|e| matches!(e, Effect::Call(ServerCall::Show))));
+    assert_eq!(
+        events(&effects),
+        vec![(WindowId(1), WindowEvent::Ime(Ime::Enabled))]
+    );
+}
+
+#[test]
+fn hide_then_cursor_sync_updates_widget_without_showing() {
+    let mut machine = MaliitMachine::new();
+    let _ = machine.step(InputEvent::Sync(Some(target(1, None))));
+    let _ = machine.step(InputEvent::Hide);
+    let effects = machine.step(InputEvent::Sync(Some(target(1, Some((1, 2, 3, 4))))));
+    match effects.as_slice() {
+        [Effect::Call(ServerCall::UpdateWidget { focus_changed, .. })] => {
+            assert!(!focus_changed);
+        }
+        other => panic!("unexpected effects: {other:?}"),
+    }
+    assert!(events(&effects).is_empty());
+}
+
+#[test]
+fn hide_then_reset_sync_shows_keyboard_again() {
+    let mut machine = MaliitMachine::new();
+    let _ = machine.step(InputEvent::Sync(Some(target(1, None))));
+    let _ = machine.step(InputEvent::Hide);
+    let mut reset = target(1, None);
+    reset.reset = true;
+    let effects = machine.step(InputEvent::Sync(Some(reset)));
+    assert!(matches!(effects[0], Effect::Call(ServerCall::Reset)));
+    match &effects[1] {
+        Effect::Call(ServerCall::UpdateWidget { focus_changed, .. }) => {
+            assert!(focus_changed);
+        }
+        other => panic!("unexpected effect: {other:?}"),
+    }
+    assert!(matches!(effects[2], Effect::Call(ServerCall::Show)));
+    assert_eq!(
+        events(&effects),
+        vec![(WindowId(1), WindowEvent::Ime(Ime::Enabled))]
+    );
+}
+
+#[test]
+fn hide_then_purpose_change_sync_shows_keyboard_again() {
+    let mut machine = MaliitMachine::new();
+    let _ = machine.step(InputEvent::Sync(Some(target(1, None))));
+    let _ = machine.step(InputEvent::Hide);
+    let mut password = target(1, None);
+    password.purpose = ImePurpose::Password;
+    let effects = machine.step(InputEvent::Sync(Some(password)));
+    assert!(matches!(effects[0], Effect::Call(ServerCall::Reset)));
+    match &effects[1] {
+        Effect::Call(ServerCall::UpdateWidget { info, focus_changed }) => {
+            assert!(focus_changed);
+            assert_eq!(info.get("hiddenText"), Some(&Value::Bool(true)));
+        }
+        other => panic!("unexpected effect: {other:?}"),
+    }
+    assert!(matches!(effects[2], Effect::Call(ServerCall::Show)));
     assert_eq!(
         events(&effects),
         vec![(WindowId(1), WindowEvent::Ime(Ime::Enabled))]

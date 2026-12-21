@@ -188,7 +188,14 @@ impl MaliitMachine {
                             focus_changed: true,
                         },
                     );
-                } else if cursor_changed || active.panel == PanelState::Hidden {
+                    // Only an explicit reset or purpose change re-shows a panel hidden by the
+                    // server; routine cursor/state syncs must not resurrect it.
+                    if active.panel == PanelState::Hidden {
+                        push_call(out, ServerCall::Show);
+                        push_event(out, active.target.window_id, Ime::Enabled);
+                        active.panel = PanelState::Shown;
+                    }
+                } else if cursor_changed {
                     push_call(
                         out,
                         ServerCall::UpdateWidget {
@@ -196,11 +203,6 @@ impl MaliitMachine {
                             focus_changed: false,
                         },
                     );
-                }
-                if active.panel == PanelState::Hidden {
-                    push_call(out, ServerCall::Show);
-                    push_event(out, active.target.window_id, Ime::Enabled);
-                    active.panel = PanelState::Shown;
                 }
             }
             _ => {

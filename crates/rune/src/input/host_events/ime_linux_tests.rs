@@ -1,6 +1,7 @@
 use super::{
-    ImeOp, ImeOutcome, ImeStep, ImeStepInput, ImeSync, ime_core, ime_core_with_aurora,
-    ime_event_core, ime_event_core_for, ime_ops, ime_sync_step, ime_sync_step_with_compose,
+    ImeOp, ImeOutcome, ImeStep, ImeStepInput, ImeSync, PlatformIme,
+    aurora_tap_reopens_keyboard, ime_core, ime_core_with_aurora, ime_event_core,
+    ime_event_core_for, ime_ops, ime_sync_step, ime_sync_step_with_compose,
 };
 use crate::platform::layer_shell_machine::text_input::{self, CursorRect, Effect, Event};
 use crate::{
@@ -895,4 +896,13 @@ fn aurora_plain_field_commit_keeps_ordinary_ime_routing() {
     rt.frame(0.0);
     assert_eq!(rt.state.text.text, "ok");
     assert_eq!(rt.state.causes, [Some(InputCause::ImeCommit)]);
+}
+
+#[test]
+fn aurora_tap_reopens_keyboard_only_after_platform_hide() {
+    assert!(aurora_tap_reopens_keyboard(true, PlatformIme::Disabled, true, true));
+    assert!(!aurora_tap_reopens_keyboard(false, PlatformIme::Disabled, true, true));
+    assert!(!aurora_tap_reopens_keyboard(true, PlatformIme::Enabled, true, true));
+    assert!(!aurora_tap_reopens_keyboard(true, PlatformIme::Disabled, false, true));
+    assert!(!aurora_tap_reopens_keyboard(true, PlatformIme::Disabled, true, false));
 }

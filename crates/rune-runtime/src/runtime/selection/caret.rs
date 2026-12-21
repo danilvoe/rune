@@ -106,8 +106,8 @@ struct SingleCaretEntry {
     /// A pointer press landed since the last host IME sync, so XKB/host dead-key tracking clears
     /// pending accents even when keyboard focus stayed on the same target.
     #[doc(hidden)] pub dead_key_reset: bool,
-    /// A finger tap landed on an editable text field since the host last polled it, so mobile
-    /// hosts can re-show a soft keyboard hidden by Back while the field kept focus.
+    /// A finger tap (or Aurora pointer press) on an editable text field since the host last
+    /// polled it, so mobile hosts can re-show a soft keyboard hidden by Back while focus stays.
     #[doc(hidden)] pub field_tap: bool,
     /// Whether the most recently dispatched `Action::Paste` was accepted by a handler or field.
     #[cfg(any(target_os = "android", any(test, feature = "test-helpers")))]

@@ -706,7 +706,7 @@ impl RuntimeCore {
                 let platform = self.kbd.key_platform;
                 let trailing_space = self.trailing_space_on_double_click_for(i);
                 self.set_focus(app, Some(path), false);
-                if touch
+                if (touch || rune_core::env::running_on_aurora())
                     && !self.is_node_read_only(i)
                     && self.tree.node(i).input.as_deref().is_some_and(|inp| inp.input_mode != crate::InputMode::None)
                 {

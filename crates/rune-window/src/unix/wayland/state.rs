@@ -449,7 +449,7 @@ impl WaylandState {
                 if let Some(target) = clean.as_mut() {
                     target.reset = false;
                 }
-                if reset || clean != self.maliit_target {
+                if maliit_sync_needed(reset, clean.as_ref(), self.maliit_target.as_ref()) {
                     bridge.send(MaliitCommand::Sync(next));
                     self.maliit_target = clean;
                 }
@@ -790,6 +790,14 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
     }
 }
 
+#[cfg(feature = "wayland-full")]
+/// Whether a dirty IME pass must reach the Maliit worker. An empty target is always sent even
+/// when the cached target is already `None`: after a server hide the worker stays
+/// `Active/Hidden`, and losing focus must still deactivate it before a later re-focus.
+fn maliit_sync_needed(reset: bool, next: Option<&MaliitTarget>, last: Option<&MaliitTarget>) -> bool {
+    reset || next.is_none() || next != last
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -832,5 +840,20 @@ mod tests {
         assert!(!state.redraw_flags.contains_key(&w1));
         assert!(state.redraw_flags.contains_key(&w2));
         assert_eq!(state.redraw_flags.len(), 1);
+    }
+
+    #[cfg(feature = "wayland-full")]
+    #[test]
+    fn maliit_none_target_is_always_forwarded_after_server_hide() {
+        let target = MaliitTarget {
+            window_id: WindowId(1),
+            purpose: crate::window::ImePurpose::Normal,
+            cursor: None,
+            reset: false,
+        };
+        assert!(maliit_sync_needed(false, None, None));
+        assert!(maliit_sync_needed(false, Some(&target), None));
+        assert!(!maliit_sync_needed(false, Some(&target), Some(&target)));
+        assert!(maliit_sync_needed(true, Some(&target), Some(&target)));
     }
 }

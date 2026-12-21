@@ -376,6 +376,19 @@ impl ImeSync {
     (reset, area)
 }
 
+/// Whether a field tap on Aurora must restart the IME: only when the runtime still allows IME
+/// (`enabled`) but the platform reported it hidden (`PlatformIme::Disabled`, for example after
+/// Maliit `imInitiatedHide`). Non-Aurora hosts keep their existing field-tap handling.
+#[doc(hidden)]
+pub fn aurora_tap_reopens_keyboard(
+    on_aurora: bool,
+    platform: PlatformIme,
+    enabled: bool,
+    tap: bool,
+) -> bool {
+    on_aurora && tap && platform == PlatformIme::Disabled && enabled
+}
+
 /// Computes the IME sync step for `rt` and advances `ime_state`.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn ime_sync_step(
@@ -419,6 +432,11 @@ fn ime_sync_step_inner(
     native_compose_active: bool,
 ) -> ImeStep {
     let (mut reset, area) = ime_sync_state(rt);
+    // On Aurora a pointer/mouse tap also re-requests the keyboard hidden by Maliit
+    // (`imInitiatedHide`) while the field kept focus; always consume the flag so it never
+    // sticks, and force a reset when the platform IME reports disabled.
+    let on_aurora = rune_core::env::running_on_aurora();
+    let tap = on_aurora && rt.take_field_tap();
     let pointer_pressed = std::mem::take(&mut rt.edit.dead_key_reset);
     let focus_gen = rt.focus_gen();
     let focus_moved = ime_state
@@ -433,6 +451,9 @@ fn ime_sync_step_inner(
         ime_state.reset_dead_key();
     } else if pointer_pressed {
         ime_state.reset_dead_key();
+    }
+    if aurora_tap_reopens_keyboard(on_aurora, ime_state.platform, ime_state.is_enabled(), tap) {
+        reset = true;
     }
     let secure_focus = rt.focused_ime_is_secure();
     // Only probe the Aurora OS policy when a secure field has focus so ordinary fields never
