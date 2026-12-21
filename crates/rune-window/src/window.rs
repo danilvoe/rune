@@ -448,6 +448,9 @@ impl Window {
     pub fn set_ime_allowed(&self, allowed: bool) { self.inner.set_ime_allowed(allowed); }
     #[inline]
     pub fn set_ime_purpose(&self, purpose: ImePurpose) { self.inner.set_ime_purpose(purpose); }
+    #[doc(hidden)]
+    #[inline]
+    pub fn ime_keyboard_inset(&self) -> f32 { self.inner.ime_keyboard_inset() }
     #[inline]
     pub fn focus_window(&self) { self.inner.focus_window(); }
     #[inline]

@@ -2,6 +2,11 @@
 //! `wl_shell_surface` fallback for compositors without `xdg_wm_base`) and [`PlatformWindow`].
 
 
+#[cfg(feature = "wayland-full")]
+use std::sync::{Arc, Mutex};
+
+#[cfg(feature = "wayland-full")]
+use rune_core::FxHashMap;
 use rune_wayland::backend::ObjectId;
 use rune_wayland::protocol::wl_callback::WlCallback;
 use rune_wayland::protocol::wl_compositor::WlCompositor;
@@ -141,6 +146,21 @@ pub(crate) struct FrameCallbackData {
     pub(crate) callback_id: u64,
 }
 
+/// Converts Maliit's screen-space input-method area to a logical keyboard inset from the bottom
+/// edge of a full-screen Aurora window.
+#[cfg_attr(not(feature = "wayland-full"), allow(dead_code))]
+pub(crate) fn keyboard_inset_from_area(
+    window_height_logical: u32,
+    area: Option<(i32, i32, i32, i32)>,
+) -> f32 {
+    let Some((_x, y, width, height)) = area else { return 0.0 };
+    if width <= 0 || height <= 0 || y <= 0 || i64::from(y) >= i64::from(window_height_logical) {
+        return 0.0;
+    }
+    let window_height = window_height_logical as f32;
+    (window_height - y as f32).clamp(0.0, window_height)
+}
+
 /// Shared mutable Wayland window state accessed by both protocol dispatch and [`WaylandWindow`].
 pub(crate) struct WaylandWindowState {
     pub(crate) conn: Connection,
@@ -223,6 +243,42 @@ pub(crate) struct WaylandWindowState {
     pub(crate) ime_reset_pending: bool,
     #[cfg(feature = "wayland-full")]
     pub(crate) ime_cursor_dirty: bool,
+    #[cfg(feature = "wayland-full")]
+    pub(crate) ime_keyboard_area: Option<(i32, i32, i32, i32)>,
+}
+
+/// Whether a `MaliitEvent::Window` disabled event may clear the cached Maliit target.
+#[cfg_attr(not(feature = "wayland-full"), allow(dead_code))]
+pub(crate) fn should_clear_maliit_target(
+    disabled: bool,
+    event_window: WindowId,
+    target: Option<WindowId>,
+) -> bool {
+    disabled && target == Some(event_window)
+}
+
+/// Whether a worker keyboard area may be applied: `None` resets always pass, while pointer areas
+/// require the active Maliit target and window IME focus.
+#[cfg_attr(not(feature = "wayland-full"), allow(dead_code))]
+pub(crate) fn worker_area_allowed(
+    area_is_some: bool,
+    target_matches: bool,
+    has_focus: bool,
+    ime_allowed: bool,
+) -> bool {
+    !area_is_some || (target_matches && has_focus && ime_allowed)
+}
+
+/// Clears the stored Maliit keyboard area on every window, returning whether any changed.
+#[cfg(feature = "wayland-full")]
+pub(crate) fn clear_ime_keyboard_areas(
+    windows: &FxHashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
+) -> bool {
+    let mut changed = false;
+    for win in windows.values() {
+        changed |= win.lock().unwrap().apply_ime_keyboard_area(None);
+    }
+    changed
 }
 
 impl WaylandWindowState {
@@ -267,6 +323,38 @@ impl WaylandWindowState {
         !self.focused_seats.is_empty() || self.qt_visibility.is_some_and(|(_, focused)| focused)
     }
 
+    /// Stores the latest Maliit keyboard area, returning whether it changed.
+    #[cfg(feature = "wayland-full")]
+    pub(crate) fn apply_ime_keyboard_area(
+        &mut self,
+        area: Option<(i32, i32, i32, i32)>,
+    ) -> bool {
+        if self.ime_keyboard_area == area {
+            return false;
+        }
+        self.ime_keyboard_area = area;
+        true
+    }
+
+    /// Applies a worker keyboard area, filtering keyboard-area updates by target/focus while
+    /// always allowing resets to clear stale geometry.
+    #[cfg(feature = "wayland-full")]
+    pub(crate) fn apply_worker_ime_keyboard_area(
+        &mut self,
+        area: Option<(i32, i32, i32, i32)>,
+        target_matches: bool,
+    ) -> bool {
+        if !worker_area_allowed(
+            area.is_some(),
+            target_matches,
+            self.has_focus(),
+            self.ime_allowed,
+        ) {
+            return false;
+        }
+        self.apply_ime_keyboard_area(area)
+    }
+
     /// Updates the `qt_extended_surface.onscreen_visibility` state and returns `Some(true)` when
     /// effective focus was gained or `Some(false)` when it was lost (including entered-pointer
     /// cursor resync flagging), or `None` when effective focus did not change.
@@ -276,6 +364,10 @@ impl WaylandWindowState {
         let was_focused = self.has_focus();
         self.qt_visibility = Some((visibility, focused));
         let now_focused = self.has_focus();
+        #[cfg(feature = "wayland-full")]
+        if !now_focused {
+            self.ime_keyboard_area = None;
+        }
         if was_focused == now_focused {
             return None;
         }
@@ -319,6 +411,10 @@ impl WaylandWindowState {
         self.focused_seats.retain(|s| s != seat);
         let lost_focus = was_focused && !self.has_focus();
         if lost_focus {
+            #[cfg(feature = "wayland-full")]
+            {
+                self.ime_keyboard_area = None;
+            }
             for p in &mut self.entered_pointers {
                 p.needs_cursor_resync = true;
             }
@@ -588,5 +684,23 @@ impl WaylandWindowState {
         }
         self.wl_surface.destroy();
         self.conn.flush().ok();
+    }
+}
+
+impl super::WaylandWindow {
+    /// Logical height of the Aurora on-screen keyboard currently covering this window from below.
+    pub(crate) fn ime_keyboard_inset(&self) -> f32 {
+        #[cfg(feature = "wayland-full")]
+        {
+            let st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            keyboard_inset_from_area(st.size.height, st.ime_keyboard_area)
+        }
+        #[cfg(not(feature = "wayland-full"))]
+        {
+            0.0
+        }
     }
 }

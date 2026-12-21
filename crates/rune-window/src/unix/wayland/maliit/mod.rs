@@ -13,7 +13,9 @@ use std::os::fd::{AsRawFd, RawFd};
 
 use rune_dbus::{TryRecv, WakeReceiver, WakeSender};
 
-pub(crate) use machine::{MaliitCommand, MaliitEvent, MaliitTarget};
+pub(crate) use machine::{
+    MaliitCommand, MaliitEvent, MaliitTarget, maliit_sync_needed,
+};
 
 /// Main-thread handle for the Maliit worker thread.
 pub(crate) struct MaliitBridge {

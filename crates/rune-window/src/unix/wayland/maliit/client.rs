@@ -112,7 +112,12 @@ impl Worker {
         for effect in effects {
             match effect {
                 Effect::Event(window_id, event) => {
-                    if self.evt_tx.send(MaliitEvent { window_id, event }).is_err() {
+                    if self.evt_tx.send(MaliitEvent::Window { window_id, event }).is_err() {
+                        // Main event loop already exited.
+                    }
+                }
+                Effect::KeyboardArea { window_id, area } => {
+                    if self.evt_tx.send(MaliitEvent::KeyboardArea { window_id, area }).is_err() {
                         // Main event loop already exited.
                     }
                 }
@@ -379,7 +384,8 @@ impl Interface for InputContext {
                 Ok(EncodedBody::empty())
             }
             "updateInputMethodArea" => {
-                let _: (i32, i32, i32, i32) = DbusDecode::decode(args)?;
+                let (x, y, width, height): (i32, i32, i32, i32) = DbusDecode::decode(args)?;
+                self.push(InputEvent::Area { x, y, width, height });
                 Ok(EncodedBody::empty())
             }
             "setGlobalCorrectionEnabled" | "setRedirectKeys" | "setDetectableAutoRepeat" => {

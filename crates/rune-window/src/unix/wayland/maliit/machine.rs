@@ -31,9 +31,9 @@ pub(crate) enum MaliitCommand {
 
 /// Worker to main-thread event with its destination window.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct MaliitEvent {
-    pub(crate) window_id: WindowId,
-    pub(crate) event: WindowEvent,
+pub(crate) enum MaliitEvent {
+    Window { window_id: WindowId, event: WindowEvent },
+    KeyboardArea { window_id: WindowId, area: Option<(i32, i32, i32, i32)> },
 }
 
 /// Input-context callbacks queued by the D-Bus object-server thread.
@@ -43,6 +43,7 @@ pub(crate) enum InputEvent {
     Commit(String),
     Preedit(String, Option<(usize, usize)>),
     Key(KeyEvent),
+    Area { x: i32, y: i32, width: i32, height: i32 },
     Hide,
     ActivationLost,
     Disconnected,
@@ -60,6 +61,7 @@ pub(crate) enum ServerCall {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Effect {
     Event(WindowId, WindowEvent),
+    KeyboardArea { window_id: WindowId, area: Option<(i32, i32, i32, i32)> },
     Call(ServerCall),
 }
 
@@ -80,6 +82,7 @@ struct Active {
     target: MaliitTarget,
     preedit: PreeditState,
     panel: PanelState,
+    keyboard_area: Option<(i32, i32, i32, i32)>,
 }
 
 #[derive(Debug, Default)]
@@ -123,6 +126,7 @@ impl MaliitMachine {
                         active.panel = PanelState::Hidden;
                         push_event(&mut out, active.target.window_id, Ime::Disabled);
                     }
+                    reset_keyboard_area(active, &mut out);
                 }
             }
             InputEvent::Commit(text) => {
@@ -156,6 +160,20 @@ impl MaliitMachine {
                             is_synthetic: false,
                         },
                     ));
+                }
+            }
+            InputEvent::Area { x, y, width, height } => {
+                if let State::Active(active) = &mut self.state
+                    && active.panel == PanelState::Shown
+                {
+                    let area = (x, y, width, height);
+                    if active.keyboard_area != Some(area) {
+                        active.keyboard_area = Some(area);
+                        out.push(Effect::KeyboardArea {
+                            window_id: active.target.window_id,
+                            area: Some(area),
+                        });
+                    }
                 }
             }
         }
@@ -215,6 +233,7 @@ impl MaliitMachine {
                     target,
                     preedit: PreeditState::Empty,
                     panel: PanelState::Shown,
+                    keyboard_area: None,
                 });
                 push_call(out, ServerCall::Activate);
                 push_call(out, ServerCall::UpdateWidget { info, focus_changed: true });
@@ -233,6 +252,7 @@ impl MaliitMachine {
         if active.panel == PanelState::Shown {
             push_event(out, active.target.window_id, Ime::Disabled);
         }
+        reset_keyboard_area(&mut active, out);
         push_call(out, ServerCall::Hide);
         push_call(
             out,
@@ -248,6 +268,16 @@ impl MaliitMachine {
         if active.panel == PanelState::Shown {
             push_event(out, active.target.window_id, Ime::Disabled);
         }
+        reset_keyboard_area(&mut active, out);
+    }
+}
+
+fn reset_keyboard_area(active: &mut Active, out: &mut Vec<Effect>) {
+    if active.keyboard_area.take().is_some() {
+        out.push(Effect::KeyboardArea {
+            window_id: active.target.window_id,
+            area: None,
+        });
     }
 }
 
@@ -300,6 +330,17 @@ pub(crate) fn state_information(target: &MaliitTarget) -> VarDict {
     info.insert("winId".into(), Value::U64(0));
     info.insert("toolbarId".into(), Value::I32(0));
     info
+}
+
+/// Whether a dirty IME pass must reach the Maliit worker. An empty target is always sent even
+/// when the cached target is already `None`: after a server hide the worker stays
+/// `Active/Hidden`, and losing focus must still deactivate it before a later re-focus.
+pub(crate) fn maliit_sync_needed(
+    reset: bool,
+    next: Option<&MaliitTarget>,
+    last: Option<&MaliitTarget>,
+) -> bool {
+    reset || next.is_none() || next != last
 }
 
 /// Converts Maliit/Qt `updatePreedit` cursor position (UTF-16 code units) to a UTF-8 byte range.

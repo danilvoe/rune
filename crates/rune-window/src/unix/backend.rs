@@ -267,6 +267,14 @@ impl WindowBackend for UnixWindow {
     fn set_ime_cursor_area(&self, position: Position, size: Size) { match_unix!(self, w => w.set_ime_cursor_area(position, size)) }
     fn set_ime_allowed(&self, allowed: bool) { match_unix!(self, w => w.set_ime_allowed(allowed)) }
     fn set_ime_purpose(&self, purpose: ImePurpose) { match_unix!(self, w => w.set_ime_purpose(purpose)) }
+    fn ime_keyboard_inset(&self) -> f32 {
+        match self {
+            #[cfg(any(feature = "wayland", feature = "wayland-core"))]
+            Self::Wayland(w) => w.ime_keyboard_inset(),
+            #[cfg(feature = "x11")]
+            Self::X11(_) => 0.0,
+        }
+    }
     fn focus_window(&self) { match_unix!(self, w => w.focus_window()) }
     fn has_focus(&self) -> bool { match_unix!(self, w => w.has_focus()) }
     fn request_user_attention(&self, request_type: Option<UserAttentionType>) { match_unix!(self, w => w.request_user_attention(request_type)) }

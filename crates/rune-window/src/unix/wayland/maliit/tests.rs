@@ -25,7 +25,17 @@ fn events(effects: &[Effect]) -> Vec<(WindowId, WindowEvent)> {
         .iter()
         .filter_map(|effect| match effect {
             Effect::Event(wid, event) => Some((*wid, event.clone())),
-            Effect::Call(_) => None,
+            Effect::KeyboardArea { .. } | Effect::Call(_) => None,
+        })
+        .collect()
+}
+
+fn areas(effects: &[Effect]) -> Vec<(WindowId, Option<(i32, i32, i32, i32)>)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::KeyboardArea { window_id, area } => Some((*window_id, *area)),
+            Effect::Event(..) | Effect::Call(_) => None,
         })
         .collect()
 }
@@ -282,4 +292,71 @@ fn disconnected_emits_disabled_once() {
         vec![(WindowId(1), WindowEvent::Ime(Ime::Disabled))]
     );
     assert!(events(&machine.step(InputEvent::Disconnected)).is_empty());
+}
+
+#[test]
+fn keyboard_area_updates_only_active_and_on_change() {
+    let mut machine = MaliitMachine::new();
+    assert!(areas(&machine.step(InputEvent::Area { x: 0, y: 100, width: 720, height: 500 })).is_empty());
+    let _ = machine.step(InputEvent::Sync(Some(target(1, None))));
+    let first = machine.step(InputEvent::Area { x: 0, y: 100, width: 720, height: 500 });
+    assert_eq!(areas(&first), vec![(WindowId(1), Some((0, 100, 720, 500)))]);
+    let repeated = machine.step(InputEvent::Area { x: 0, y: 100, width: 720, height: 500 });
+    assert!(areas(&repeated).is_empty());
+    let moved = machine.step(InputEvent::Area { x: 0, y: 200, width: 720, height: 400 });
+    assert_eq!(areas(&moved), vec![(WindowId(1), Some((0, 200, 720, 400)))]);
+}
+
+#[test]
+fn hide_resets_keyboard_area_once() {
+    let mut machine = MaliitMachine::new();
+    let _ = machine.step(InputEvent::Sync(Some(target(1, None))));
+    let _ = machine.step(InputEvent::Area { x: 0, y: 100, width: 720, height: 500 });
+    let hidden = machine.step(InputEvent::Hide);
+    assert_eq!(areas(&hidden), vec![(WindowId(1), None)]);
+    let again = machine.step(InputEvent::Hide);
+    assert!(areas(&again).is_empty());
+}
+
+#[test]
+fn deactivation_and_target_switch_reset_keyboard_area() {
+    let mut machine = MaliitMachine::new();
+    let _ = machine.step(InputEvent::Sync(Some(target(1, None))));
+    let _ = machine.step(InputEvent::Area { x: 0, y: 100, width: 720, height: 500 });
+    let switched = machine.step(InputEvent::Sync(Some(target(2, None))));
+    assert_eq!(areas(&switched), vec![(WindowId(1), None)]);
+    let _ = machine.step(InputEvent::Area { x: 0, y: 300, width: 720, height: 300 });
+    let deactivated = machine.step(InputEvent::Sync(None));
+    assert_eq!(areas(&deactivated), vec![(WindowId(2), None)]);
+    let _ = machine.step(InputEvent::Sync(Some(target(3, None))));
+    let _ = machine.step(InputEvent::Area { x: 0, y: 300, width: 720, height: 300 });
+    assert_eq!(areas(&machine.step(InputEvent::ActivationLost)), vec![(WindowId(3), None)]);
+}
+
+#[test]
+fn area_while_hidden_is_ignored() {
+    let mut machine = MaliitMachine::new();
+    let _ = machine.step(InputEvent::Sync(Some(target(1, None))));
+    let _ = machine.step(InputEvent::Hide);
+    let stale = machine.step(InputEvent::Area { x: 0, y: 100, width: 720, height: 500 });
+    assert!(areas(&stale).is_empty());
+    let again = machine.step(InputEvent::Hide);
+    assert!(areas(&again).is_empty());
+    let sync = machine.step(InputEvent::Sync(Some(target(1, None))));
+    assert!(!sync.iter().any(|effect| matches!(
+        effect,
+        Effect::Call(ServerCall::Show) | Effect::Event(_, WindowEvent::Ime(Ime::Enabled))
+    )));
+}
+
+#[test]
+fn disconnected_resets_keyboard_area() {
+    let mut machine = MaliitMachine::new();
+    let _ = machine.step(InputEvent::Sync(Some(target(1, None))));
+    let _ = machine.step(InputEvent::Area { x: 0, y: 100, width: 720, height: 500 });
+    assert_eq!(
+        areas(&machine.step(InputEvent::Disconnected)),
+        vec![(WindowId(1), None)]
+    );
+    assert!(areas(&machine.step(InputEvent::Disconnected)).is_empty());
 }

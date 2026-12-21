@@ -346,6 +346,8 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             ime_reset_pending: false,
             #[cfg(feature = "wayland-full")]
             ime_cursor_dirty: false,
+            #[cfg(feature = "wayland-full")]
+            ime_keyboard_area: None,
         };
 
         win_state.apply_size_constraints();

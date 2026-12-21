@@ -50,9 +50,13 @@ use super::seat::{
     SeatData, SeatState, teardown_seat_keyboard, teardown_seat_pointer, teardown_seat_touch,
 };
 use super::window::WaylandWindowState;
+#[cfg(feature = "wayland-full")]
+use super::window::state::should_clear_maliit_target;
 use super::logical_to_physical_rounded;
 #[cfg(feature = "wayland-full")]
-use super::maliit::{MaliitBridge, MaliitCommand, MaliitTarget};
+use super::maliit::{
+    MaliitBridge, MaliitCommand, MaliitEvent, MaliitTarget, maliit_sync_needed,
+};
 
 /// User data for `xdg_activation_token_v1`.
 #[derive(Debug, Clone)]
@@ -479,33 +483,43 @@ impl WaylandState {
         let alive = bridge.drain(&mut events);
         let mut delivered = false;
         for event in events {
-            let disabled = matches!(&event.event, WindowEvent::Ime(crate::event::Ime::Disabled));
-            let deliver = if let Some(win) = self.windows.get(&event.window_id) {
-                let st = win.lock().unwrap();
-                disabled || (st.has_focus() && st.ime_allowed)
-            } else {
-                false
-            };
-            if deliver {
-                if disabled {
-                    // The worker hid/deactivated the context (`imInitiatedHide`,
-                    // `activationLostEvent` or a link drop). Forget the last synced target so
-                    // the next dirty IME state re-sends the same target and re-shows/re-activates.
-                    self.maliit_target = None;
+            match event {
+                MaliitEvent::Window { window_id, event } => {
+                    let disabled = matches!(&event, WindowEvent::Ime(crate::event::Ime::Disabled));
+                    let deliver = if let Some(win) = self.windows.get(&window_id) {
+                        let st = win.lock().unwrap();
+                        disabled || (st.has_focus() && st.ime_allowed)
+                    } else {
+                        false
+                    };
+                    if deliver {
+                        let target = self.maliit_target.as_ref().map(|t| t.window_id);
+                        if should_clear_maliit_target(disabled, window_id, target) {
+                            // Worker hid/deactivated the context; forget the synced target so the
+                            // next dirty IME state re-sends it and re-shows/re-activates.
+                            self.maliit_target = None;
+                        }
+                        self.events_sink.push_window_event(event, window_id);
+                        delivered = true;
+                    }
                 }
-                self.events_sink.push_window_event(event.event, event.window_id);
-                delivered = true;
+                MaliitEvent::KeyboardArea { window_id, area } => {
+                    let target = self.maliit_target.as_ref().map(|t| t.window_id);
+                    if let Some(win) = self.windows.get(&window_id) {
+                        let mut st = win.lock().unwrap();
+                        delivered |= st.apply_worker_ime_keyboard_area(area, target == Some(window_id));
+                    }
+                }
             }
         }
         if !alive {
             self.maliit = None;
+            delivered |= super::window::state::clear_ime_keyboard_areas(&self.windows);
             if let Some(target) = self.maliit_target.take()
                 && self.windows.contains_key(&target.window_id)
             {
-                self.events_sink.push_window_event(
-                    WindowEvent::Ime(crate::event::Ime::Disabled),
-                    target.window_id,
-                );
+                let disabled = WindowEvent::Ime(crate::event::Ime::Disabled);
+                self.events_sink.push_window_event(disabled, target.window_id);
                 delivered = true;
             }
         }
@@ -790,16 +804,11 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
     }
 }
 
-#[cfg(feature = "wayland-full")]
-/// Whether a dirty IME pass must reach the Maliit worker. An empty target is always sent even
-/// when the cached target is already `None`: after a server hide the worker stays
-/// `Active/Hidden`, and losing focus must still deactivate it before a later re-focus.
-fn maliit_sync_needed(reset: bool, next: Option<&MaliitTarget>, last: Option<&MaliitTarget>) -> bool {
-    reset || next.is_none() || next != last
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::window::state::{
+        keyboard_inset_from_area, should_clear_maliit_target, worker_area_allowed,
+    };
     use super::*;
 
     #[test]
@@ -855,5 +864,62 @@ mod tests {
         assert!(maliit_sync_needed(false, Some(&target), None));
         assert!(!maliit_sync_needed(false, Some(&target), Some(&target)));
         assert!(maliit_sync_needed(true, Some(&target), Some(&target)));
+    }
+
+    #[test]
+    fn keyboard_inset_hidden_or_empty_is_zero() {
+        assert_eq!(keyboard_inset_from_area(1600, None), 0.0);
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, 0, 720, 600))), 0.0);
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, 1000, 0, 600))), 0.0);
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, 1000, -1, 600))), 0.0);
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, 1000, 720, 0))), 0.0);
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, 1000, 720, -5))), 0.0);
+    }
+
+    #[test]
+    fn keyboard_inset_above_window_is_zero() {
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, 1600, 720, 600))), 0.0);
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, 1700, 720, 600))), 0.0);
+        assert_eq!(keyboard_inset_from_area(0, Some((0, 1, 720, 600))), 0.0);
+    }
+
+    #[test]
+    fn keyboard_inset_matches_area_top_above_bottom_edge() {
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, 1000, 720, 600))), 600.0);
+        assert_eq!(keyboard_inset_from_area(720, Some((0, 300, 720, 420))), 420.0);
+    }
+
+    #[test]
+    fn keyboard_inset_at_lower_edge_clamps_to_window() {
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, 1500, 720, 500))), 100.0);
+        assert_eq!(keyboard_inset_from_area(1600, Some((0, 1599, 720, 600))), 1.0);
+    }
+
+    #[test]
+    fn should_clear_maliit_target_only_for_matching_disabled_window() {
+        let a = WindowId(1);
+        let b = WindowId(2);
+        assert!(should_clear_maliit_target(true, a, Some(a)));
+        assert!(!should_clear_maliit_target(true, a, Some(b)));
+        assert!(!should_clear_maliit_target(true, a, None));
+        assert!(!should_clear_maliit_target(false, a, Some(a)));
+        assert!(!should_clear_maliit_target(false, a, Some(b)));
+        assert!(!should_clear_maliit_target(false, a, None));
+    }
+
+    #[test]
+    fn worker_area_allowed_filters_pointer_areas_and_allows_resets() {
+        for target_matches in [false, true] {
+            for has_focus in [false, true] {
+                for ime_allowed in [false, true] {
+                    let expected = target_matches && has_focus && ime_allowed;
+                    assert_eq!(
+                        worker_area_allowed(true, target_matches, has_focus, ime_allowed),
+                        expected
+                    );
+                    assert!(worker_area_allowed(false, target_matches, has_focus, ime_allowed));
+                }
+            }
+        }
     }
 }
