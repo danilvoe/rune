@@ -20,7 +20,11 @@ pub struct OwnedTexture(Option<rune_gpu::Texture>);
 /// [`rune_gpu::Buffer::destroy`] immediately when no tracked `CommandEncoder` is open, or defers
 /// destruction until every active encoder open at drop time has submitted or dropped unsubmitted.
 #[derive(Debug)]
-pub struct OwnedBuffer(Option<rune_gpu::Buffer>);
+#[cfg_attr(not(target_arch = "wasm32"), repr(transparent))]
+pub struct OwnedBuffer(
+    #[cfg(target_arch = "wasm32")] Option<rune_gpu::Buffer>,
+    #[cfg(not(target_arch = "wasm32"))] rune_gpu::Buffer,
+);
 
 const _: () = {
     assert!(std::mem::size_of::<OwnedTexture>() == std::mem::size_of::<rune_gpu::Texture>());
@@ -98,13 +102,28 @@ impl OwnedBuffer {
     /// Takes sole ownership of `buffer`.
     #[inline]
     pub fn new(buffer: rune_gpu::Buffer) -> Self {
-        Self(Some(buffer))
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self(Some(buffer))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self(buffer)
+        }
     }
 
     /// Consumes this wrapper and returns the inner [`rune_gpu::Buffer`] without destroying it.
     #[inline]
-    pub fn into_inner(mut self) -> rune_gpu::Buffer {
-        self.0.take().expect("OwnedBuffer inner handle missing")
+    pub fn into_inner(self) -> rune_gpu::Buffer {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut this = self;
+            this.0.take().expect("OwnedBuffer inner handle missing")
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.0
+        }
     }
 
     /// Clones a non-owning [`rune_gpu::Buffer`] handle for secondary bindings or staging copies.
@@ -138,7 +157,14 @@ impl Deref for OwnedBuffer {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        self.0.as_ref().expect("OwnedBuffer inner handle missing")
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.0.as_ref().expect("OwnedBuffer inner handle missing")
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            &self.0
+        }
     }
 }
 
@@ -163,10 +189,10 @@ impl PartialEq<rune_gpu::Buffer> for OwnedBuffer {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 impl Drop for OwnedBuffer {
     #[inline]
     fn drop(&mut self) {
-        #[cfg(target_arch = "wasm32")]
         if let Some(buffer) = self.0.take() {
             retire_buffer(buffer);
         }
