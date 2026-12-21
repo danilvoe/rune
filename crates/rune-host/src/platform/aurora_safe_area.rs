@@ -113,8 +113,58 @@ fn open_dconf_libs() -> Result<DconfLibs, String> {
     }
 }
 
+/// Makes the real user dconf database visible when the app redirected `XDG_CONFIG_HOME`
+/// (OpenCode on Aurora points it at its own config directory, while libdconf looks for the
+/// `user-db:user` database at `$XDG_CONFIG_HOME/dconf/user`). A read-through symlink leaves the
+/// original database untouched and keeps later dconf changes visible.
+#[cfg(target_os = "linux")]
+fn ensure_dconf_user_db() {
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) else {
+        return;
+    };
+    let home = PathBuf::from(home);
+    if !home.is_absolute() {
+        return;
+    }
+    let home_config = home.join(".config");
+    let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home_config.clone());
+    if xdg_config == home_config {
+        return;
+    }
+    let real = home_config.join("dconf/user");
+    if !real.is_file() {
+        return;
+    }
+    let link = xdg_config.join("dconf/user");
+    match std::fs::symlink_metadata(&link) {
+        Ok(meta) => {
+            let dangling = std::fs::metadata(&link).is_err();
+            if !meta.file_type().is_symlink() || !dangling || std::fs::remove_file(&link).is_err() {
+                return;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    let Some(parent) = link.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let _ = symlink(&real, &link);
+}
+
 #[cfg(target_os = "linux")]
 fn read_cutout_dconf(libs: &DconfLibs) -> Result<Cutout, String> {
+    ensure_dconf_user_db();
     // SAFETY: the libraries stay loaded for the process lifetime, every resolved symbol has the
     // public dconf/GLib/GObject C ABI, and every non-null client and variant is released before
     // this function returns.
