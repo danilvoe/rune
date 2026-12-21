@@ -2,12 +2,14 @@
 
 pub(crate) mod input;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, Weak};
 
+use rune_core::{FxHashMap, FxHashSet};
 use rune_x11::{
-    self as x11, Event as XrbEvent, sync,
+    Event as XrbEvent, sync,
     xproto::{self, EventMask},
 };
 
@@ -17,17 +19,22 @@ use crate::event::{
 };
 use crate::keyboard::scancode;
 use crate::platform::x11::{
-    X11ConfigureOutcome, X11MapOrVisibleAction, evaluate_x11_configure_notify,
+    X11_SEND_EVENT_MASK, X11ConfigureOutcome, X11MapOrVisibleAction, evaluate_x11_configure_notify,
 };
 use crate::window::WindowId;
 use crate::unix::EventSink;
 use crate::unix::xkb;
 
 use super::connection::XConnection;
-use super::dnd::{Dnd, DndDataParseError, DndState};
+use super::dnd::Dnd;
+#[cfg(test)]
+use super::dnd::matches_pending_dnd_request;
 use super::input::DeviceValuators;
 use super::make_window_id;
-use super::window::{X11WindowInner, X11WindowState};
+use super::window::inner::{
+    HIDDEN_EWMH, HIDDEN_ICONIC, HIDDEN_UNMAPPED, WM_STATE_ICONIC, update_hidden_flag,
+};
+use super::window::{Visibility, X11WindowInner, X11WindowState};
 use super::xim::{ImeEvent, ImeRequest, XimDrainedEvent, XimManager};
 
 /// In-flight `XdndSelection` conversion request awaiting a matching `SelectionNotify`.
@@ -37,6 +44,7 @@ pub(crate) struct PendingDndRequest {
     pub(crate) source: xproto::Window,
     pub(crate) target: xproto::Atom,
     pub(crate) time: xproto::Timestamp,
+    pub(crate) for_drop: bool,
 }
 
 /// Stateful X11 event translator owning XKB, XDND, XI2 valuators, and XIM generation gating.
@@ -50,9 +58,9 @@ pub(crate) struct X11EventProcessor {
     pub(crate) ime_rx: Receiver<ImeRequest>,
     pub(crate) pending_ime_events: VecDeque<(u32, ImeEvent, u64)>,
     pub(crate) pending_xim_drained: VecDeque<(XimDrainedEvent, u64)>,
-    pub(crate) composing_windows: HashSet<u32>,
-    pub(crate) ime_generations: HashMap<u32, u64>,
-    pub(crate) pressed_keys: HashSet<u32>,
+    pub(crate) composing_windows: FxHashSet<u32>,
+    pub(crate) ime_generations: FxHashMap<u32, u64>,
+    pub(crate) pressed_keys: FxHashSet<u32>,
     pub(crate) active_window: Option<u32>,
     pub(crate) device_events: DeviceEvents,
     pub(crate) events_sink: EventSink,
@@ -78,9 +86,9 @@ impl X11EventProcessor {
             ime_rx,
             pending_ime_events: VecDeque::new(),
             pending_xim_drained: VecDeque::new(),
-            composing_windows: HashSet::new(),
-            ime_generations: HashMap::new(),
-            pressed_keys: HashSet::new(),
+            composing_windows: FxHashSet::default(),
+            ime_generations: FxHashMap::default(),
+            pressed_keys: FxHashSet::default(),
             active_window: None,
             device_events: DeviceEvents::default(),
             events_sink: EventSink::new(),
@@ -174,7 +182,7 @@ impl X11EventProcessor {
     /// immediately suppresses later buffered preedit/commit events.
     pub(crate) fn drain_ime_with(
         &mut self,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
         mut emit: impl FnMut(WindowId, WindowEvent),
     ) {
         self.process_ime_requests();
@@ -246,12 +254,12 @@ impl X11EventProcessor {
                         emit(make_window_id(win), WindowEvent::Ime(Ime::Commit(text)));
                     }
                 }
-                XimDrainedEvent::ReplayedKey { window, keycode, pressed } => {
-                    if windows.contains_key(&window) && !self.composing_windows.contains(&window) {
-                        if let Some(ev) = self.build_xkb_key_event(keycode, pressed) {
-                            emit(make_window_id(window), ev);
-                        }
-                    }
+                XimDrainedEvent::ReplayedKey { window, keycode, pressed, state } => {
+                    dispatch_xim_replayed_key(
+                        &mut self.xkb, &mut self.pressed_keys, &self.composing_windows,
+                        self.active_window, windows.contains_key(&window), window, keycode,
+                        pressed, state, &mut emit,
+                    );
                 }
             }
         }
@@ -261,31 +269,42 @@ impl X11EventProcessor {
     pub(crate) fn process_event(
         &mut self,
         event: XrbEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.process_ime_requests();
         match event {
             XrbEvent::ClientMessage(ev) => self.on_client_message(&ev, windows),
-            XrbEvent::SelectionNotify(ev) => self.on_selection_notify(&ev, windows),
+            XrbEvent::SelectionNotify(ev) => self.on_dnd_selection_notify(&ev, windows),
             XrbEvent::ConfigureNotify(ev) => self.on_configure_notify(&ev, windows),
             XrbEvent::ReparentNotify(ev) => self.on_reparent_notify(&ev, windows),
             XrbEvent::MapNotify(ev) => {
-                if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
-                    if let Some(action) = apply_map_notify_state(&win.state, &ev) {
-                        win.redraw_requested.store(true, std::sync::atomic::Ordering::Release);
-                        win.finish_mapped_or_visible(action);
+                if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade)
+                    && let Some(action) = apply_map_notify_state(&win.state, &ev)
+                {
+                    if matches!(action, X11MapOrVisibleAction::Apply { .. }) {
+                        self.update_window_occlusion(&win, HIDDEN_UNMAPPED, false);
+                        if !win.is_minimized() {
+                            win.redraw_requested.store(true, Ordering::Release);
+                        }
                     }
+                    win.finish_mapped_or_visible(action);
+                }
+            }
+            XrbEvent::UnmapNotify(ev) => {
+                if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade)
+                    && let Some(occluded) =
+                        apply_unmap_notify_state(&win.state, &win.hidden_state, &ev)
+                {
+                    self.events_sink.push_window_event(
+                        WindowEvent::Occluded(occluded),
+                        make_window_id(ev.window),
+                    );
                 }
             }
             XrbEvent::DestroyNotify(ev) => {
                 self.on_window_destroyed(ev.window);
                 self.ime_generations.remove(&ev.window);
-                if self
-                    .pending_dnd_request
-                    .is_some_and(|req| req.requestor == ev.window || req.source == ev.window)
-                {
-                    self.pending_dnd_request = None;
-                }
+                self.on_dnd_window_destroyed(ev.window);
                 if let Some(xim) = self.xim.as_mut() {
                     xim.remove_context(ev.window);
                 }
@@ -418,15 +437,10 @@ impl X11EventProcessor {
         }
     }
 
-    fn reset_dnd(&mut self) {
-        self.dnd.reset();
-        self.pending_dnd_request = None;
-    }
-
     fn on_client_message(
         &mut self,
         ev: &xproto::ClientMessageEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         let atoms = self.xconn.atoms();
         let data = ev.data.as_data32();
@@ -470,132 +484,13 @@ impl X11EventProcessor {
         if ev.format != 32 || !windows.contains_key(&ev.window) {
             return;
         }
-
-        if ev.type_ == atoms.XdndEnter {
-            let source = data[0];
-            let flags = data[1];
-            let version = flags >> 24;
-            if version > 5 || source == x11::NONE {
-                return;
-            }
-            self.reset_dnd();
-            self.dnd.version = Some(version);
-            let has_type_list = (flags & 1) != 0;
-            let types = if has_type_list {
-                self.dnd.get_type_list(source)
-            } else {
-                vec![data[2], data[3], data[4]]
-            };
-            self.dnd.type_list = Some(types);
-            self.dnd.source_window = Some(source);
-        } else if ev.type_ == atoms.XdndPosition {
-            let source = data[0];
-            if self.dnd.source_window != Some(source) {
-                if source != x11::NONE {
-                    self.dnd.send_status(ev.window, source, DndState::Rejected);
-                    self.xconn.xcb().flush().ok();
-                }
-                return;
-            }
-            let time = if self.dnd.version.unwrap_or(0) >= 1 { data[3] } else { x11::CURRENT_TIME };
-            let wants_uri = self
-                .dnd
-                .type_list
-                .as_ref()
-                .is_some_and(|list| list.contains(&atoms.TextUriList));
-            if wants_uri {
-                if self.dnd.result.is_none() {
-                    self.pending_dnd_request = Some(PendingDndRequest {
-                        requestor: ev.window,
-                        source,
-                        target: atoms.TextUriList,
-                        time,
-                    });
-                    self.dnd.convert_selection(ev.window, time);
-                }
-                let status = Dnd::status_state(self.dnd.result.as_ref());
-                self.dnd.send_status(ev.window, source, status);
-            } else {
-                self.dnd.send_status(ev.window, source, DndState::Rejected);
-            }
-            self.xconn.xcb().flush().ok();
-        } else if ev.type_ == atoms.XdndDrop {
-            let source = data[0];
-            if self.dnd.source_window != Some(source) {
-                if source != x11::NONE {
-                    self.dnd.send_finished(ev.window, source, DndState::Rejected);
-                    self.xconn.xcb().flush().ok();
-                }
-                return;
-            }
-            let wid = make_window_id(ev.window);
-            let state = Dnd::finish_state(self.dnd.result.as_ref());
-            if let Some(Ok(ref paths)) = self.dnd.result {
-                for path in paths {
-                    self.events_sink
-                        .push_window_event(WindowEvent::DroppedFile(path.clone()), wid);
-                }
-            }
-            self.dnd.send_finished(ev.window, source, state);
-            self.reset_dnd();
-            self.xconn.xcb().flush().ok();
-        } else if ev.type_ == atoms.XdndLeave {
-            let source = data[0];
-            if self.dnd.source_window == Some(source) {
-                self.reset_dnd();
-                self.events_sink.push_window_event(
-                    WindowEvent::HoveredFileCancelled,
-                    make_window_id(ev.window),
-                );
-            }
-        }
-    }
-
-    fn on_selection_notify(
-        &mut self,
-        ev: &xproto::SelectionNotifyEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
-    ) {
-        let atoms = self.xconn.atoms();
-        if ev.selection != atoms.XdndSelection
-            || !windows.contains_key(&ev.requestor)
-            || !matches_pending_dnd_request(
-                self.pending_dnd_request,
-                self.dnd.source_window,
-                ev.requestor,
-                ev.target,
-                ev.time,
-            )
-            || (ev.property != x11::NONE && ev.property != atoms.XdndSelection)
-        {
-            return;
-        }
-        self.pending_dnd_request = None;
-        if ev.property == x11::NONE {
-            self.dnd.result = Some(Err(DndDataParseError::EmptyData));
-            return;
-        }
-        let parsed = match self.dnd.read_data(ev.requestor) {
-            Some(data) => {
-                let parsed = Dnd::parse_data(&data);
-                if let Ok(ref paths) = parsed {
-                    let wid = make_window_id(ev.requestor);
-                    for path in paths {
-                        self.events_sink
-                            .push_window_event(WindowEvent::HoveredFile(path.clone()), wid);
-                    }
-                }
-                parsed
-            }
-            None => Err(DndDataParseError::EmptyData),
-        };
-        self.dnd.result = Some(parsed);
+        self.on_dnd_client_message(ev, windows);
     }
 
     fn on_configure_notify(
         &mut self,
         ev: &xproto::ConfigureNotifyEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) else {
             return;
@@ -624,7 +519,7 @@ impl X11EventProcessor {
     fn on_reparent_notify(
         &mut self,
         ev: &xproto::ReparentNotifyEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
             let has_focus = apply_reparent_notify_state(&win.state, ev);
@@ -636,7 +531,7 @@ impl X11EventProcessor {
     fn on_property_notify(
         &mut self,
         ev: &xproto::PropertyNotifyEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         let atoms = self.xconn.atoms();
         if ev.atom == atoms.RESOURCE_MANAGER || ev.atom == atoms._XSETTINGS_SETTINGS {
@@ -644,19 +539,56 @@ impl X11EventProcessor {
             self.process_dpi_change(windows);
         } else if ev.atom == atoms._NET_SUPPORTED {
             self.xconn.refresh_supported_hints();
-        } else if ev.atom == atoms._NET_WM_STATE
-            || ev.atom == atoms._NET_WM_ALLOWED_ACTIONS
+        } else if ev.atom == atoms._NET_WM_STATE {
+            let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) else {
+                return;
+            };
+            let hidden = ev.state != xproto::Property::DELETE
+                && self
+                    .xconn
+                    .get_property_u32(ev.window, atoms._NET_WM_STATE, xproto::AtomEnum::ATOM.into())
+                    .is_some_and(|s| s.contains(&atoms._NET_WM_STATE_HIDDEN));
+            self.update_window_occlusion(&win, HIDDEN_EWMH, hidden);
+            win.mark_wm_state_changed();
+            if !win.is_minimized() {
+                win.redraw_requested.store(true, Ordering::Release);
+            }
+        } else if ev.atom == atoms.WM_STATE {
+            let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) else {
+                return;
+            };
+            let iconic = ev.state != xproto::Property::DELETE
+                && self
+                    .xconn
+                    .get_property_u32(ev.window, atoms.WM_STATE, xproto::AtomEnum::ANY.into())
+                    .is_some_and(|s| s.first() == Some(&WM_STATE_ICONIC));
+            self.update_window_occlusion(&win, HIDDEN_ICONIC, iconic);
+        } else if ev.atom == atoms._NET_WM_ALLOWED_ACTIONS
             || ev.atom == atoms._GTK_EDGE_CONSTRAINTS
             || ev.atom == atoms._NET_FRAME_EXTENTS
         {
             if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
                 win.mark_wm_state_changed();
-                win.redraw_requested.store(true, std::sync::atomic::Ordering::Release);
+                if !win.is_minimized() {
+                    win.redraw_requested.store(true, Ordering::Release);
+                }
             }
         }
     }
 
-    fn process_dpi_change(&mut self, windows: &HashMap<u32, Weak<X11WindowInner>>) {
+    fn update_window_occlusion(&mut self, win: &X11WindowInner, flag: u8, on: bool) {
+        if let Some(occluded) = win.set_hidden_flag(flag, on) {
+            self.events_sink.push_window_event(
+                WindowEvent::Occluded(occluded),
+                make_window_id(win.xwindow),
+            );
+            if !occluded {
+                win.redraw_requested.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn process_dpi_change(&mut self, windows: &FxHashMap<u32, Weak<X11WindowInner>>) {
         self.xconn.invalidate_monitor_cache();
         let new_scale = self.xconn.primary_monitor().map_or(1.0, |m| m.scale_factor());
         for (&xwin, weak) in windows {
@@ -715,6 +647,24 @@ pub(crate) fn apply_reparent_notify_state(
     st.has_focus
 }
 
+/// Filters `UnmapNotify` to non-synthetic events for the window itself (`ev.event == ev.window`)
+/// while visible (`Visibility != No`), setting `HIDDEN_UNMAPPED` and returning `Some(true)` when
+/// the window transitions into the occluded state.
+pub(crate) fn apply_unmap_notify_state(
+    state: &Mutex<X11WindowState>,
+    hidden_state: &AtomicU8,
+    ev: &xproto::UnmapNotifyEvent,
+) -> Option<bool> {
+    if (ev.response_type & X11_SEND_EVENT_MASK) != 0 || ev.event != ev.window {
+        return None;
+    }
+    let guard = state.lock().unwrap();
+    if guard.visibility == Visibility::No {
+        return None;
+    }
+    update_hidden_flag(hidden_state, HIDDEN_UNMAPPED, true)
+}
+
 /// Filters `MapNotify` to the window itself (`ev.event == ev.window`) and advances visibility
 /// state via [`X11WindowInner::apply_mapped_or_visible_state`].
 pub(crate) fn apply_map_notify_state(
@@ -725,28 +675,6 @@ pub(crate) fn apply_map_notify_state(
         return None;
     }
     Some(X11WindowInner::apply_mapped_or_visible_state(state))
-}
-
-/// Returns `true` when a `SelectionNotify` reply matches the pending `XdndSelection` conversion
-/// request for the active drag source window.
-///
-/// Per ICCCM §2.2, owners echo the requested `target` and `time` from `SelectionRequest`, so
-/// non-zero timestamps must match strictly; when the request used `CURRENT_TIME` (e.g. XDND v0),
-/// any reply timestamp is accepted in case a source substitutes its own timestamp instead of `0`.
-fn matches_pending_dnd_request(
-    pending: Option<PendingDndRequest>,
-    source_window: Option<xproto::Window>,
-    requestor: xproto::Window,
-    target: xproto::Atom,
-    time: xproto::Timestamp,
-) -> bool {
-    let Some(req) = pending else {
-        return false;
-    };
-    source_window == Some(req.source)
-        && requestor == req.requestor
-        && target == req.target
-        && (req.time == x11::CURRENT_TIME || time == req.time)
 }
 
 /// Returns `true` for core X11 `MappingNotify` events covering modifier or keyboard mappings,
@@ -764,6 +692,21 @@ pub(crate) fn is_keymap_reload_event(event: &XrbEvent) -> bool {
         XrbEvent::XkbNewKeyboardNotify(_) | XrbEvent::XkbMapNotify(_) => true,
         XrbEvent::MappingNotify(ev) => is_keyboard_mapping_notify(ev),
         _ => false,
+    }
+}
+
+/// Emits a non-zero XIM-replayed key event using its own captured X11 modifier `state` (matching
+/// `on_key_event`) so late async replays (e.g. XTest chords under IBus after modifier release)
+/// retain their original modifiers and restore XKB state immediately afterward.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_xim_replayed_key(
+    xkb: &mut xkb::KeyboardContext, pressed_keys: &mut FxHashSet<u32>,
+    composing_windows: &FxHashSet<u32>, active_window: Option<u32>, has_window: bool,
+    window: u32, keycode: u32, pressed: bool, state: u16,
+    emit: impl FnMut(WindowId, WindowEvent),
+) {
+    if has_window && keycode != 0 && !composing_windows.contains(&window) {
+        input::emit_xkb_key_event_with_state(xkb, pressed_keys, active_window, window, keycode, pressed, state, emit);
     }
 }
 

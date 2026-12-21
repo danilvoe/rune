@@ -6,7 +6,7 @@ use super::{Instance, Node, NodeId, PaintKeep, RuntimeCore, own_key_with, shift}
 #[cfg(debug_assertions)]
 use super::{PaintRec, inh_key};
 #[cfg(debug_assertions)]
-use crate::render::{KIND_LAYER, KIND_LAYER_END};
+use crate::render::Kind;
 #[cfg(debug_assertions)]
 use crate::runtime::paint::retained::keep::prev_paint_slices;
 
@@ -14,6 +14,9 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
 #[inline(never)]
 #[doc(hidden)] pub fn classify_unfit_node(n: &Node) -> crate::frame::stage::PaintKeepMissReason {
     use crate::frame::stage::PaintKeepMissReason;
+    if !n.live.is_empty() {
+        return PaintKeepMissReason::LiveBinding;
+    }
     if n.vis.has_surface()
         || n.vis.pixels.is_some()
         || n.vis.cold.get().is_some_and(|vc| vc.web_image.is_some())
@@ -32,7 +35,11 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
                 || vc.alpha_cast != 0
         })
         || n.cold.get().is_some_and(|c| {
-            c.material.is_some() || c.native_view.is_some() || c.retained_layer.is_some()
+            c.material.is_some()
+                || c.native_view.is_some()
+                || c.retained_layer.is_some()
+                || c.above.is_some()
+                || c.help_open
         })
     {
         return PaintKeepMissReason::EffectOrLayer;
@@ -84,7 +91,111 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
     assert!(k.recs[hi..].iter().all(|r| r.inst(&k.rec_extras).iter().all(|&v| v as usize <= start)), "paint keep: a record past {hi} follows layer {owner}'s marker");
 }
 
+/// Returns `true` when every non-empty `ReusedSpan` has a non-overflowing
+/// `[new_start, new_start + len)` interval in monotone non-overlapping order.
+/// Zero-length spans are skipped.
+#[inline]
+pub(super) fn reused_spans_ordered_disjoint(
+    reused: &[crate::runtime::memo_reuse::ReusedSpan],
+) -> bool {
+    let mut prev_end = 0usize;
+    for rs in reused {
+        if rs.len == 0 {
+            continue;
+        }
+        let Some(rs_end) = rs.new_start.checked_add(rs.len) else {
+            return false;
+        };
+        if rs.new_start < prev_end {
+            return false;
+        }
+        prev_end = rs_end;
+    }
+    true
+}
+
+/// Returns `true` when non-empty `[cs_start, cs_end)` is completely covered by a strictly
+/// contiguous run of eligible in-place (`same_path`, `moved`, `new_start == old_start`)
+/// `ReusedSpan`s starting at or after `*ri`, and the immediately following entry (when non-empty)
+/// starts at or after the covered end without overflow. Here `moved` certifies that every slot
+/// kept its original uncloned `Node` (no `Node::epoch` bump), including the exterior-only
+/// `[0, start)` / `[end, total_len)` slice supplied by `finalize_apply` for in-place retained
+/// splices; `note_same_id_topo` never inspects `old_nodes`.
+///
+/// Empty or inverted intervals (`cs_start >= cs_end`) return `false` without advancing `*ri`.
+/// Callers scanning multiple intervals or needing rejection of non-adjacent unsorted, overlapping,
+/// or overflowing spans (including behind intervening zero-length spans) should validate `reused`
+/// once with `reused_spans_ordered_disjoint` before the loop so total work stays
+/// `O(skip_spans.len() + reused.len())`. Advances `*ri` past spans ending at or before `cs_start`
+/// and leaves `*ri` on the last span inspected so later intervals starting inside the same span or
+/// after a rejected span continue in linear time. Zero-length spans are skipped; holes, overlaps,
+/// `!same_path`, `!moved`, shifted spans (`new_start != old_start`), and overflowing endpoints
+/// return `false`.
+#[inline]
+pub(super) fn covered_by_in_place_reused(
+    reused: &[crate::runtime::memo_reuse::ReusedSpan],
+    ri: &mut usize,
+    cs_start: usize,
+    cs_end: usize,
+) -> bool {
+    if cs_start >= cs_end {
+        return false;
+    }
+    while *ri < reused.len()
+        && reused[*ri]
+            .new_start
+            .checked_add(reused[*ri].len)
+            .is_some_and(|end| end <= cs_start)
+    {
+        *ri += 1;
+    }
+    let mut covered = cs_start;
+    while covered < cs_end {
+        let Some(rs) = reused.get(*ri) else {
+            return false;
+        };
+        if rs.len == 0 {
+            *ri += 1;
+            continue;
+        }
+        let Some(rs_end) = rs.new_start.checked_add(rs.len) else {
+            return false;
+        };
+        if !rs.same_path
+            || !rs.moved
+            || rs.new_start != rs.old_start
+            || rs.new_start > covered
+            || (covered > cs_start && rs.new_start != covered)
+        {
+            return false;
+        }
+        covered = rs_end;
+        if covered < cs_end {
+            *ri += 1;
+        }
+    }
+    reused.get(*ri + 1).is_none_or(|next| {
+        next.len == 0
+            || (next.new_start >= covered && next.new_start.checked_add(next.len).is_some())
+    })
+}
+
 impl PaintKeep {
+    /// Tests: returns the same-topology clean intervals accepted by `note_same_id_topo`.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn same_topo_clean_spans(&self) -> &[(u32, u32)] {
+        &self.same_topo.clean_spans
+    }
+
+    /// Tests: returns `true` when the last `keep_begin` observed the same global `EPOCH` that
+    /// `note_same_id_topo` recorded after `apply` (no concurrent `next_epoch` between them).
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn same_topo_epoch_matched_last_paint(&self) -> bool {
+        self.prev_paint_epoch == Some(self.same_topo.epoch_after_apply)
+    }
+
     #[inline]
     #[doc(hidden)] pub fn is_recording(&self) -> bool {
         self.recording
@@ -147,19 +258,29 @@ impl PaintKeepScanRecordsCoreExt for RuntimeCore {
         let new_own = own_key_with(self, self.tree.has_dissolve, self.active_modal().is_some(), self.tree.has_versioned_shapes(), self.paint.passive_shape_mode, Some(spliced_rev), i);
         let k = self.paint.keep.or_insert();
         if delta != 0 {
+            let mut deepest_relocated = None;
             for (r_idx, rec) in k.recs.iter_mut().enumerate() {
                 if rec.capture_slot() != 0 { continue; }
                 if r_idx < i {
                     if rec.end as usize > i {
                         let new_end = (rec.inst_end(&k.rec_extras) as isize + delta) as u32;
-                        rec.set_inst_end(&mut k.rec_extras, new_end);
+                        if rec.set_inst_end(&mut k.rec_extras, new_end) {
+                            rec.set_kept_copy(false);
+                            deepest_relocated = Some(r_idx);
+                        }
                     }
                 } else if r_idx == i {
                     let new_end = (rec.inst_end(&k.rec_extras) as isize + delta) as u32;
-                    rec.set_inst_end(&mut k.rec_extras, new_end);
+                    if rec.set_inst_end(&mut k.rec_extras, new_end) {
+                        rec.set_kept_copy(false);
+                        deepest_relocated = Some(r_idx);
+                    }
                 } else {
                     rec.shift_inst(&mut k.rec_extras, delta);
                 }
+            }
+            if let Some(deepest) = deepest_relocated {
+                super::super::clear_kept_copy_chain(&self.tree.nodes, &mut k.recs, deepest);
             }
         }
         k.recs[i].own = new_own;
@@ -170,29 +291,29 @@ impl PaintKeepScanRecordsCoreExt for RuntimeCore {
             }
             if extra != k.shift[i].bounds {
                 k.shift[i].bounds = extra;
-                let mut cur = self.tree.nodes[i].parent();
+                let mut cur = self.tree.node(i).parent();
                 while let Some(p) = cur {
                     k.shift[p].bounds = shift::union_bounds(k.shift[p].bounds, extra);
-                    cur = self.tree.nodes[p].parent();
+                    cur = self.tree.node(p).parent();
                 }
             }
         }
         if shape_flags.unquantized_tri && i < k.shift.len() {
             k.shift[i].flags &= !shift::SHIFT_VIS;
             k.recs[i].set_layout_vis(false);
-            let mut cur = self.tree.nodes[i].parent();
+            let mut cur = self.tree.node(i).parent();
             while let Some(p) = cur {
                 k.shift[p].flags &= !shift::SHIFT_VIS;
                 k.recs[p].set_layout_vis(false);
-                cur = self.tree.nodes[p].parent();
+                cur = self.tree.node(p).parent();
             }
         }
         if shape_flags.unshiftable && i < k.shift.len() && (k.shift[i].flags & shift::HAS_UNBOXED_SHAPE) == 0 {
             k.shift[i].flags |= shift::HAS_UNBOXED_SHAPE;
-            let mut cur = self.tree.nodes[i].parent();
+            let mut cur = self.tree.node(i).parent();
             while let Some(p) = cur {
                 k.shift[p].flags |= shift::HAS_UNBOXED_SHAPE;
-                cur = self.tree.nodes[p].parent();
+                cur = self.tree.node(p).parent();
             }
         }
     }
@@ -214,9 +335,9 @@ impl PaintKeepScanRecords2CoreExt for RuntimeCore {
         let node_idx = if let Some(idx) = instance_index {
             self.paint.keep.or_init().node_for_instance(&self.tree.nodes, idx)?
         } else if why == crate::render::cpu_boot::NeedsGpu::NativeSurface && !self.surfaces.is_empty() {
-            self.tree.nodes.iter().enumerate().find_map(|(i, n)| (n.vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false)).then_some(i))?
+            crate::runtime::paint::helpers::iter_all_slots(&self.tree).find(|&i| self.tree.node(i).vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false))?
         } else { return None; };
-        let label = crate::runtime::commit::path::keyed_scope(&self.tree.nodes[node_idx].path);
+        let label = crate::runtime::commit::path::keyed_scope(&self.tree.node(node_idx).path);
         (!label.is_empty()).then_some(label)
     }
 }
@@ -281,7 +402,7 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
         let was_images = was.images(&k.prev_rec_extras);
         if k.images[range(now.images(&k.rec_extras))] != k.prev_images[range(was_images)] { differ.push("held images"); }
         if !differ.is_empty() && !(allow_image_race && self.held_images_raced(was_images, differ)) {
-            let path = self.tree.nodes[r].path.as_str();
+            let path = self.tree.node(r).path.as_str();
             self.paint.keep.or_insert().record_mismatch(shifted, path, differ);
         }
     }
@@ -307,8 +428,8 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
         let bytes = bytemuck::cast_slice::<Instance, u8>;
         let mut depth = 0u32;
         let ok = painted.iter().zip(kept).all(|(p, q)| {
-            let (mut exp, kind) = (*q, q.params[1]);
-            if kind == KIND_LAYER_END {
+            let (mut exp, kind) = (*q, q.kind());
+            if kind == Some(Kind::LayerEnd) {
                 depth = depth.saturating_sub(1);
             } else {
                 if sp.shift_x != 0.0 || sp.shift_y != 0.0 { exp.translate_geometry(sp.shift_x, sp.shift_y); }
@@ -318,7 +439,7 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
                 if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, sp.shift_y); }
                 else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, sp.shift_y); }
                 else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, sp.shift_y); }
-                if kind == KIND_LAYER { depth += 1; }
+                if kind == Some(Kind::Layer) { depth += 1; }
             }
             bytes(std::slice::from_ref(p)) == bytes(std::slice::from_ref(&exp))
         });
@@ -346,7 +467,7 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
             let exp = if pow2 {
                 [b[0] + ddx, b[1] + ddy, b[2] + ddx, b[3] + ddy]
             } else {
-                match super::layout_shift::node_hit_xy_bounds(&self.tree, &self.paint, &self.scene, id, r, outer_clip, s, for_hit) {
+                match super::layout_shift::node_hit_xy_bounds(&self.tree, self.tree.geom(&self.commit.layout), &self.paint, &self.scene, id, r, outer_clip, s, for_hit) {
                     Some(bounds) => bounds,
                     None => return false,
                 }

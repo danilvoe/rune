@@ -6,10 +6,12 @@
 //!
 //! Also here: finding the node at a path through `path_ids` and `node_index` rather than a scan.
 
+use std::cell::OnceCell;
+
 use super::*;
 
 /// Indices into `TreeState::nodes`, in tree order, of the nodes each scan visits.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 #[doc(hidden)] pub struct NodeLists {
     /// Scroll viewports (`El::scroll`).
     #[doc(hidden)] pub scrolls: Vec<usize>,
@@ -36,9 +38,22 @@ use super::*;
     /// All nodes with any live wake source (`live`, `Pixels`, shader textures, live shapes, or
     /// image pills): what `subscribe_live` visits instead of scanning `0..nodes.len()`.
     #[doc(hidden)] pub live_sources: Vec<usize>,
-    /// Keyed or trace-named nodes (`n.key.is_some() || n.trace_name.is_some()`): what
-    /// `record_rewind` visits instead of scanning `0..nodes.len()`.
-    #[doc(hidden)] pub rewind_targets: Vec<usize>,
+    /// Lazy cache of keyed or trace-named nodes (`n.key.is_some() || n.trace_name.is_some()`):
+    /// populated on demand by [`Self::rewind_targets`] so commits pay no carry/copy cost while
+    /// `Rewind` is inactive.
+    rewind_targets: OnceCell<Vec<usize>>,
+    /// Nodes participating in hover or press visual tracks or shadowing (`hover`, `hover_fill`,
+    /// `hover_border`, `hover_radius`, `hover_brightness`, `hover_group`, `hover_alone`,
+    /// `hover_group_shared`, `hover_scale`, `group_scale`, `group_motion`, `press`, `press_color`,
+    /// `press_fill`, `press_border`, `press_brightness`, `press_scale`, `press_scale_inset`, or
+    /// `press_offset`), in ascending node-index order.
+    #[doc(hidden)] pub hover_or_press_nodes: Vec<usize>,
+}
+
+impl PartialEq for NodeLists {
+    fn eq(&self, other: &Self) -> bool {
+        self.lists() == other.lists()
+    }
 }
 
 impl NodeLists {
@@ -65,7 +80,8 @@ impl NodeLists {
             scroll_snaps,
             hover_group_members,
             live_sources,
-            rewind_targets,
+            rewind_targets: _,
+            hover_or_press_nodes,
         } = self;
         [
             scrolls,
@@ -82,12 +98,22 @@ impl NodeLists {
             reveal_caret,
             hover_group_members,
             live_sources,
-            rewind_targets,
             on_scroll_offset_tx,
+            hover_or_press_nodes,
         ]
     }
 
+    #[inline]
+    fn clear_rewind_targets(&mut self) {
+        if self.rewind_targets.get_mut().is_some() {
+            self.rewind_targets = OnceCell::new();
+        }
+    }
+
     fn lists_mut(&mut self) -> [&mut Vec<usize>; 16] {
+        // Every mutating operation on `NodeLists` goes through `lists_mut`, so resetting here
+        // prevents a cached `rewind_targets` slice from outliving the lists it matched.
+        self.clear_rewind_targets();
         let Self {
             scrolls,
             on_layout,
@@ -104,7 +130,8 @@ impl NodeLists {
             scroll_snaps,
             hover_group_members,
             live_sources,
-            rewind_targets,
+            rewind_targets: _,
+            hover_or_press_nodes,
         } = self;
         [
             scrolls,
@@ -121,9 +148,38 @@ impl NodeLists {
             reveal_caret,
             hover_group_members,
             live_sources,
-            rewind_targets,
             on_scroll_offset_tx,
+            hover_or_press_nodes,
         ]
+    }
+
+    /// Returns the indices into `nodes` (the slice these lists were built from), in ascending
+    /// order, of keyed or trace-named nodes (`n.key.is_some() || n.trace_name.is_some()`).
+    ///
+    /// Populated and cached on first query so commits pay neither allocation nor carry/copy work
+    /// while `Rewind` is inactive; any mutation of `self` clears the cache.
+    #[inline]
+    #[doc(hidden)] pub fn rewind_targets(&self, nodes: &[Node]) -> &[usize] {
+        self.rewind_targets
+            .get_or_init(|| Self::collect_rewind_targets(nodes))
+            .as_slice()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_rewind_targets(nodes: &[Node]) -> Vec<usize> {
+        nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| {
+                let is_target = n.key.is_some()
+                    || n.cold
+                        .get()
+                        .and_then(|c| c.rare.get())
+                        .is_some_and(|r| r.trace_name.is_some());
+                is_target.then_some(i)
+            })
+            .collect()
     }
 
     /// Classifies a single node into the lists it belongs in, in the order of [`Self::lists`].
@@ -131,7 +187,8 @@ impl NodeLists {
     fn sort_node(i: usize, n: &Node, mut put: impl FnMut(usize, usize)) {
         let mut has_live = false;
         let mut has_scroll_chrome = false;
-        let mut has_trace_name = false;
+        let mut has_hover_or_press =
+            n.vis_flags.hover_group() || n.vis.hover().a > 0.0 || n.vis.press().a > 0.0;
         if let Some(c) = n.cold.get() {
             if c.scroll.is_some() {
                 put(0, i);
@@ -147,11 +204,13 @@ impl NodeLists {
             if let Some(r) = c.rare.get() {
                 has_live = !r.live.is_empty();
                 has_scroll_chrome = r.scroll_chrome.is_some();
-                has_trace_name = r.trace_name.is_some();
             }
-        }
-        if n.key.is_some() || has_trace_name {
-            put(14, i);
+            if !has_hover_or_press
+                && n.press_visual_extra()
+                    .is_some_and(|p| p.press_inset_bits.is_some())
+            {
+                has_hover_or_press = true;
+            }
         }
         let mut put_scroll_offset = false;
         if let Some(h) = n.handlers.get() {
@@ -184,11 +243,14 @@ impl NodeLists {
                 put_scroll_offset = true;
             }
             if h.on_scroll_offset_tx.is_some() {
-                put(15, i);
+                put(14, i);
             }
             if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() || h.on_near_top.is_some()
             {
                 put(7, i);
+            }
+            if h.has_press_scale() || h.press_offset.is_some() {
+                has_hover_or_press = true;
             }
         }
         if has_scroll_chrome && !put_scroll_offset {
@@ -209,7 +271,23 @@ impl NodeLists {
             }
             if v.group_motion.is_some() || v.hover_share.is_some() || v.group_scale.is_some() {
                 put(12, i);
+                has_hover_or_press = true;
+            } else if v.hover_alone
+                || v.hover_scale.is_some()
+                || v.hover_fill.is_some()
+                || v.hover_border.is_some()
+                || v.hover_radius.is_some()
+                || v.hover_brightness.is_some()
+                || v.press_color.is_some()
+                || v.press_fill.is_some()
+                || v.press_border.is_some()
+                || v.press_brightness.is_some()
+            {
+                has_hover_or_press = true;
             }
+        }
+        if has_hover_or_press {
+            put(15, i);
         }
         let tc = n.text_spec().and_then(|t| t.cold.get());
         if has_live || tc.is_some_and(|c| c.live.is_some()) {
@@ -289,7 +367,11 @@ impl NodeLists {
         self.lists()
             .into_iter()
             .map(|v| v.capacity() * size_of::<usize>())
-            .sum()
+            .sum::<usize>()
+            + self
+                .rewind_targets
+                .get()
+                .map_or(0, |v| v.capacity() * size_of::<usize>())
     }
 
     fn fill(&mut self, nodes: &[Node]) {
@@ -329,7 +411,7 @@ struct FreshEntry {
     #[doc(hidden)] pub lists: std::rc::Weak<NodeLists>,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static FRESH_NODE_LISTS: std::cell::RefCell<Vec<FreshEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -515,11 +597,17 @@ impl types::TreeState {
     /// doesn't hold has no node: every node's id comes from it, and it forgets a path only once
     /// no node has its id. An index that misses (mid-commit, when it already describes the next
     /// tree) falls back to the scan.
+    #[inline]
     #[doc(hidden)] pub fn find_path(
         &self,
         path: &str,
         keep: impl Fn(usize) -> bool,
     ) -> Option<usize> {
+        self.find_path_dyn(path, &keep)
+    }
+
+    #[inline(never)]
+    fn find_path_dyn(&self, path: &str, keep: &dyn Fn(usize) -> bool) -> Option<usize> {
         let scan = || {
             self.nodes
                 .iter()

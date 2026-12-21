@@ -262,6 +262,7 @@ impl El {
         let memo_len = self.memo_children().map_or(0, |m| m.children.len());
         let has_memo = self.cold.has_memo();
         let Some(t) = self.text.as_mut() else { return self };
+        crate::el::TextSpec::ensure_unsealed_isolates(t);
         if at > t.content.len() || !t.content.is_char_boundary(at) {
             return self;
         }
@@ -498,6 +499,7 @@ pub struct InlineImage {
     rise: f32,
     bleed: f32,
     label: Option<String>,
+    help: Option<String>,
 }
 
 fn points(v: f32) -> f32 {
@@ -506,7 +508,7 @@ fn points(v: f32) -> f32 {
 
 impl InlineImage {
     pub fn new(pixels: crate::Pixels, width: f32, ascent: f32, descent: f32) -> Self {
-        rune_core::render_used::mark_block_image(); Self { pixels, width: points(width), ascent: points(ascent), descent: points(descent), rise: 0.0, bleed: 0.0, label: None }
+        rune_core::render_used::mark_block_image(); Self { pixels, width: points(width), ascent: points(ascent), descent: points(descent), rise: 0.0, bleed: 0.0, label: None, help: None }
     }
     /// Shifts the image vertically relative to the text baseline in points: positive values raise
     /// the box upward above the baseline and negative values lower it below. Non-finite values
@@ -531,8 +533,17 @@ impl InlineImage {
         self.label = (!label.is_empty()).then_some(label);
         self
     }
+    /// A tooltip shown while the pointer rests on the image, matching [`El::help`] (like an HTML
+    /// `title` attribute): after the same delay, in the same look, anchored under the image. Takes
+    /// precedence over any help on its enclosing element without emitting a separate accessibility
+    /// `Role::Image` node. An empty text is treated as none.
+    pub fn help(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        self.help = (!text.is_empty()).then_some(text);
+        self
+    }
     #[doc(hidden)] pub fn into_bare(self) -> BareIcon {
-        let Self { pixels, width, ascent, descent, rise, bleed, label } = self;
+        let Self { pixels, width, ascent, descent, rise, bleed, label, help } = self;
         BareIcon {
             size: 0.0,
             gap: 0.0,
@@ -540,7 +551,7 @@ impl InlineImage {
             image: Some(pixels),
             replace: Some(Replace { width, ascent, descent, rise, bleed }),
             label,
-            help: None,
+            help,
         }
     }
 }

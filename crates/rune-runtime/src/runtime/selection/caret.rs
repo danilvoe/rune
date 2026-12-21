@@ -473,7 +473,7 @@ impl RuntimeCore {
             } else if stack.moving {
                 for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c) && nodes[j].in_flow()) {
                     if let Some(g) = self.motion.grows.get(&nodes[j].id) {
-                        dy += (g.h - nodes[j].local.h) + stack.row_margin_delta(&nodes[j].id, g.h);
+                        dy += (g.h - self.node_h(&nodes[j])) + stack.row_margin_delta(&nodes[j].id, g.h);
                     }
                 }
                 if let Some(g) = self.motion.grows.get(&rid)
@@ -510,10 +510,10 @@ impl RuntimeCore {
         let n = &nodes[i];
         let layout = laid.view();
         let s = self.env.scale;
-        let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
+        let t = sticky::anchored_target(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
         let y = t[1] + self.stack_row_dy(nodes, i);
         let tw = text_width(layout.full_width()) / s;
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         let (x0, x1) = (t[0] + ins[0], t[2] - ins[2]);
         let (y0, y1) = (y + ins[1], y + (t[3] - t[1]) - ins[3]);
         let mut x = text_x_flow(spec, x0, x1, tw, layout, 1.0 / s);
@@ -544,7 +544,7 @@ impl RuntimeCore {
     /// Drops `keep_on_screen` and pending reveal requests only on scroll viewports enclosing the
     /// focused editor or caret-browse target, preserving holds on sibling viewports.
     #[doc(hidden)] pub fn drop_caret_scroll_holds(&mut self) {
-        if self.scroll.requests.is_empty() {
+        if self.scroll.requests.is_empty() && !self.scroll.scoped_anchors_skipped {
             return;
         }
         let target_idx = self
@@ -554,12 +554,10 @@ impl RuntimeCore {
             .or_else(|| self.selectable_focus_mounted().map(|(fi, _, _)| fi));
         if let Some(i) = target_idx {
             let mut cur = Some(i);
-            while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())) {
+            while let Some(v) = cur.and_then(|p| self.tree.node(p).parent().filter(|_| self.tree.node(p).above.is_none())) {
                 cur = Some(v);
-                if self.tree.nodes[v].scroll.is_some() {
-                    self.scroll.requests.step(requests::Event::CancelViewport {
-                        viewport: &self.tree.nodes[v].path,
-                    });
+                if self.tree.node(v).scroll.is_some() {
+                    self.scroll.cancel_viewport(&self.tree.built_ids, &self.tree.node(v).path, Some(self.tree.node(v).id));
                 }
             }
             return;
@@ -567,9 +565,8 @@ impl RuntimeCore {
         if let Some(path) = self.kbd.focus.owned().filter(|p| self.commit.virtual_inputs.contains_key(p)) {
             for (vl_path, v) in &self.commit.virtuals {
                 if element_path::in_scope(&path, Some(vl_path)) {
-                    self.scroll.requests.step(requests::Event::CancelViewport {
-                        viewport: &v.scroll_path,
-                    });
+                    let id = self.tree.path_ids.get(v.scroll_path.as_str()).copied();
+                    self.scroll.cancel_viewport(&self.tree.built_ids, &v.scroll_path, id);
                 }
             }
         }
@@ -585,6 +582,11 @@ impl RuntimeCore {
         {
             self.reveal_row(app, &ScrollReveal::into_view(None, path), true, &[]);
             self.step_scroll(0.0);
+        }
+        if self.tree.has_released_text_layouts
+            && let Some((fi, _, _)) = self.caret_browse_focus_in(&self.tree.nodes).or_else(|| self.selectable_focus_mounted())
+        {
+            self.ensure_text_layout(fi);
         }
         let follow_target = |rt: &Self| -> Option<(usize, [f32; 4])> {
             if let Some((fi, byte, affinity)) = rt.caret_browse_focus_in(&rt.tree.nodes) {
@@ -603,9 +605,9 @@ impl RuntimeCore {
         let mut scroll_mutated = false;
         for horizontal in [false, true] {
             let mut cur = Some(i);
-            while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())) {
+            while let Some(v) = cur.and_then(|p| self.tree.node(p).parent().filter(|_| self.tree.node(p).above.is_none())) {
                 cur = Some(v);
-                if !(self.tree.nodes[v].scroll.is_some() && self.tree.nodes[v].scroll_axes.has(horizontal)) {
+                if !(self.tree.node(v).scroll.is_some() && self.tree.node(v).scroll_axes.has(horizontal)) {
                     continue;
                 }
                 if scroll_mutated {
@@ -615,8 +617,9 @@ impl RuntimeCore {
                 }
                 let a = usize::from(!horizontal);
                 let sd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, v);
-                let mut start = (f64::from(self.tree.nodes[v].target[a]) + sd[a]) as f32;
-                let mut end = start + (self.tree.nodes[v].target[a + 2] - self.tree.nodes[v].target[a]);
+                let vt = self.node_target(v);
+                let mut start = (f64::from(vt[a]) + sd[a]) as f32;
+                let mut end = start + (vt[a + 2] - vt[a]);
                 if !horizontal {
                     let (clipped_start, clipped_end) = self.clip_visible_y(f64::from(start), f64::from(end));
                     start = clipped_start as f32;
@@ -624,11 +627,11 @@ impl RuntimeCore {
                 }
                 let view = f64::from(end - start);
                 let (at, len) = (f64::from(r[a] - start), f64::from(r[a + 2]));
-                let margin = f64::from(self.tree.nodes[v].scroll_edges.margin);
+                let margin = f64::from(self.tree.node(v).scroll_edges.margin);
                 let delta = scroll_edge::reveal(0.0, at, len, view, margin);
                 if delta == 0.0 { continue; }
-                let id = self.tree.nodes[v].id;
-                let stick = self.tree.nodes[v].scroll.is_some_and(|s| s.stick_bottom);
+                let id = self.tree.node(v).id;
+                let stick = self.tree.node(v).scroll.is_some_and(|s| s.stick_bottom);
                 let Some((cur, max, raw, rtl)) = self.scroll.scrolls.get(&id).map(|st| {
                     if horizontal {
                         let raw = (st.x.offset + st.x.toward(-delta)).clamp(0.0, st.x.max);
@@ -722,6 +725,7 @@ impl RuntimeCore {
 
     #[inline]
     #[doc(hidden)] pub fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        crate::runtime::api::clipboard::memory::register();
         self.edit.set_clipboard(clipboard.clone());
     }
 

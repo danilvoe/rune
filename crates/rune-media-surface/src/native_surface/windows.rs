@@ -6,7 +6,10 @@
 //! - a shared `ID3D11Texture2D` ([`SharedTexture::from_d3d11_texture`]) or `ID3D12Resource`
 //!   ([`SharedTexture::from_d3d12_resource`]), including indexed slices of texture arrays, or
 //! - a non-shared D3D11 decoder texture array copied on the GPU through [`D3d11FrameBridge`],
-//!   on the adapter from [`adapter_luid`].
+//!   on the adapter from [`adapter_luid`] (or observe it without polling via
+//!   [`on_adapter_luid`] / [`wait_adapter_luid`]; callbacks run outside `GPU_INIT` and
+//!   internal locks, and may execute concurrently or out of order with a late subscriber's
+//!   initial delivery — read [`adapter_luid`] for the latest value).
 //!
 //! Rune copies a pushed frame into a pooled texture of its own the first time it draws it, so the
 //! shared texture is read once, in one short submission. When the frame names a release fence or
@@ -27,10 +30,12 @@ pub use rune_gpu::win_com::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D12Resource,
 };
 pub use d3d11::D3d11FrameBridge;
-pub use device::adapter_luid;
+pub use device::{adapter_luid, on_adapter_luid, wait_adapter_luid};
 #[doc(hidden)]
-pub use device::{DecodedPlanes, VideoFences, device_generation, presenting_device};
-pub(crate) use device::{note_adapter, release_decoded, release_removed_device};
+pub use device::{
+    DecodedPlanes, VideoFences, device_generation, presenting_device, wait_presenting_device,
+};
+pub(crate) use device::{PendingAdapterNotify, note_adapter, release_decoded, release_removed_device};
 pub use shared::SharedTexture;
 
 use super::*;
@@ -146,9 +151,10 @@ impl Importer {
     }
 
     /// The two planes of a decoded picture as R8 and RG8 textures over its own resource, once the
-    /// decoder's write of `value` is done on the GPU. The wrappers start and stay in the shader
-    /// resource state as far as wgpu knows: a shared resource leaves every submission in COMMON
-    /// and is promoted to a read state implicitly, so wgpu never transitions it.
+    /// decoder's write of `value` is done on the GPU. The wrappers start and stay in the combined
+    /// shader resource state (`NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE`, matching DX12
+    /// bind-group tracking): a shared resource leaves every submission in COMMON and is promoted to
+    /// a read state implicitly, so Rune never emits an explicit transition barrier on it.
     pub fn import_decoded(
         &mut self,
         queue: &rune_gpu::Queue,
@@ -171,12 +177,15 @@ impl Importer {
             Some((_, _, textures)) => textures.clone(),
             None => {
                 let [w, h] = planes.size;
+                let initial_state =
+                    rune_gpu::win_com::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        | rune_gpu::win_com::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
                 let wrap = |format, width, height, plane| {
                     let desc = pipeline::descriptor(width, height, format);
                     self.device.texture_from_d3d12_plane(
                         planes.resource.clone(),
                         &desc,
-                        rune_gpu::win_com::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        initial_state,
                         plane,
                     )
                 };
@@ -571,6 +580,17 @@ impl Importer {
 
     pub(super) fn source_wrap_count(&self) -> usize {
         self.source_wraps
+    }
+
+    pub(super) fn cached_decoded_planes(
+        &self,
+        planes: &DecodedPlanes,
+    ) -> Option<&[rune_gpu::Texture; 2]> {
+        let key = planes.resource.as_raw() as usize;
+        self.planes
+            .iter()
+            .find(|(k, live, _)| *k == key && live.strong_count() > 0)
+            .map(|(_, _, textures)| textures)
     }
 }
 

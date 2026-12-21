@@ -73,6 +73,8 @@ pub mod quit;
 pub mod render;
 pub mod text;
 #[doc(hidden)]
+pub mod watchdog;
+#[doc(hidden)]
 pub mod web_image;
 pub mod window;
 
@@ -219,7 +221,7 @@ pub(crate) use frame::after_presented::PresentedOutcome;
 pub(crate) use frame::capture::{CaptureError, FramePixels, LinearFramePixels};
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use frame::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip};
+pub(crate) use frame::encoded::{FrameCacheCounts, FrameEncoded, FrameOutcome, FrameSkip, NativeSurfaceId, SampledSurfaceFrame};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use frame::presented::FramePresented;
@@ -230,7 +232,11 @@ pub(crate) use frame::stage::{
     FrameAcquireTiming, FrameFastPaths, FrameGate, FrameGpuStats, FrameObservation, FrameStage,
     FrameStageEvent, GpuMeta, LayerTargetAllocEvent, ObservationSpan, PipelineBuildEvent,
     PresentWorkerTiming, RemountBlockerCounts, RemountFastPathSnapshot, StageBoundary,
-    UploadFastPathSnapshot, UploadRejectCounts, WindowFocusEvent, WindowKeyEvent, damage_area_pct,
+    PointerHandled, UploadFastPathSnapshot, UploadRejectCounts, WindowFocusEvent, WindowKeyEvent,
+    WindowPointerEvent, WindowPointerKind, damage_area_pct,
+};
+pub use frame::stage::{
+    TouchEncodeSample, TouchEncodedTiming, TouchPresentStatus, TouchPresentTiming,
 };
 #[doc(hidden)]
 #[allow(unused_imports)]
@@ -308,7 +314,7 @@ pub(crate) use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use render::{
-    GpuLossPolicy, PrewarmEffects, RenderTier, RendererKind,
+    BlurPolicy, GpuLossPolicy, PrewarmEffects, RenderTier, RendererKind,
 };
 #[doc(hidden)]
 #[allow(unused_imports)]

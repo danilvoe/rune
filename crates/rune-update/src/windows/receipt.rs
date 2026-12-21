@@ -4,12 +4,15 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use rune_core::time::{Instant, now};
 
+use crate::crypto::{DigestProvider, ShaDigestProvider};
 use crate::store::{InstalledRelease, UpdateStore};
 
 use super::beside;
@@ -213,7 +216,32 @@ pub fn stage_with_channel(
     channel: Option<&str>,
     store: &dyn UpdateStore,
 ) -> Result<Release, String> {
-    let id = bundle::identify(path, exe_name, companion_dll)
+    stage_with_channel_and_digest(
+        root,
+        path,
+        exe_name,
+        companion_dll,
+        version,
+        sha256,
+        channel,
+        store,
+        &ShaDigestProvider,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_with_channel_and_digest(
+    root: &Path,
+    path: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    version: &str,
+    sha256: &str,
+    channel: Option<&str>,
+    store: &dyn UpdateStore,
+    digest: &dyn DigestProvider,
+) -> Result<Release, String> {
+    let id = bundle::identify_with(path, exe_name, companion_dll, digest)
         .map_err(|e| format!("could not identify staged bundle: {e}"))?;
     let dir = path.file_name().map(|n| n.to_string_lossy().into_owned());
     let clean_channel = channel
@@ -310,6 +338,28 @@ pub fn staged_dir_if_matches_channel(
     active_channel: Option<&str>,
     store: &dyn UpdateStore,
 ) -> Option<PathBuf> {
+    staged_dir_if_matches_channel_with_digest(
+        root,
+        exe_name,
+        companion_dll,
+        version,
+        sha256,
+        active_channel,
+        store,
+        &ShaDigestProvider,
+    )
+}
+
+pub(super) fn staged_dir_if_matches_channel_with_digest(
+    root: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    version: &str,
+    sha256: &str,
+    active_channel: Option<&str>,
+    store: &dyn UpdateStore,
+    digest: &dyn DigestProvider,
+) -> Option<PathBuf> {
     let r = staged(store)?;
     if r.version != version || r.sha256 != sha256 {
         return None;
@@ -326,8 +376,15 @@ pub fn staged_dir_if_matches_channel(
         }
     }
     let path = r.staged_path(root);
-    bundle::matches_id_for_version(&path, exe_name, companion_dll, &r.bundle, &r.version)
-        .then_some(path)
+    bundle::matches_id_for_version_with(
+        &path,
+        exe_name,
+        companion_dll,
+        &r.bundle,
+        &r.version,
+        digest,
+    )
+    .then_some(path)
 }
 
 /// Promotes a verified staged receipt (`rune.stagedBundle`) to `rune.installedBundle` +
@@ -341,8 +398,25 @@ pub fn at(
     companion_dll: Option<&str>,
     store: &dyn UpdateStore,
 ) -> Option<Release> {
+    at_with_digest(root, exe_name, companion_dll, store, &ShaDigestProvider)
+}
+
+pub(super) fn at_with_digest(
+    root: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    store: &dyn UpdateStore,
+    digest: &dyn DigestProvider,
+) -> Option<Release> {
     let staged_hit = staged(store).is_some_and(|r| {
-        bundle::matches_id_for_version(root, exe_name, companion_dll, &r.bundle, &r.version)
+        bundle::matches_id_for_version_with(
+            root,
+            exe_name,
+            companion_dll,
+            &r.bundle,
+            &r.version,
+            digest,
+        )
     });
     if staged_hit {
         let _lock = acquire_stage_lock(root)?;
@@ -355,17 +429,19 @@ pub fn at(
                 let Ok(mut r) = Release::from_json_value(val) else {
                     return false;
                 };
-                if !bundle::matches_id_for_version(
+                if !bundle::matches_id_for_version_with(
                     root,
                     exe_name,
                     companion_dll,
                     &r.bundle,
                     &r.version,
+                    digest,
                 ) {
                     return false;
                 }
                 if r.bundle.dll_len.is_none() && r.bundle.dll_sha256.is_none() {
-                    let Ok(full) = bundle::identify(root, exe_name, companion_dll) else {
+                    let Ok(full) = bundle::identify_with(root, exe_name, companion_dll, digest)
+                    else {
                         return false;
                     };
                     r.bundle = full;
@@ -395,7 +471,14 @@ pub fn at(
         }
     }
     installed(store).filter(|r| {
-        bundle::matches_id_for_version(root, exe_name, companion_dll, &r.bundle, &r.version)
+        bundle::matches_id_for_version_with(
+            root,
+            exe_name,
+            companion_dll,
+            &r.bundle,
+            &r.version,
+            digest,
+        )
     })
 }
 
@@ -641,33 +724,68 @@ pub fn take_apply_failure_with(
 pub struct ApplyLog {
     path: PathBuf,
     began: Instant,
+    /// `(buffered, pending_bytes)`; locked only while formatting or draining the in-memory buffer.
+    state: Mutex<(bool, String)>,
 }
 
 impl ApplyLog {
     pub fn new(updates: &Path) -> Self {
+        Self::with_buffering(updates, false)
+    }
+
+    /// Buffers lines in memory until [`Self::flush_and_disable_buffering`] or [`Drop`].
+    pub(crate) fn new_buffered(updates: &Path) -> Self {
+        Self::with_buffering(updates, true)
+    }
+
+    fn with_buffering(updates: &Path, buffered: bool) -> Self {
         Self {
             path: updates.join("apply.log"),
             began: now(),
+            state: Mutex::new((buffered, String::new())),
         }
     }
 
     pub fn line(&self, message: &str) {
+        let elapsed_us = now().saturating_duration_since(self.began).as_micros();
+        let pid = std::process::id();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.0 {
+            writeln!(state.1, "[pid {pid}] {message} [+{elapsed_us} us]").ok();
+            return;
+        }
+        drop(state);
+        self.append_bytes(format!("[pid {pid}] {message} [+{elapsed_us} us]\n").as_bytes());
+    }
+
+    /// Flushes buffered lines in one open/write and switches later calls to immediate append.
+    pub(crate) fn flush_and_disable_buffering(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.0 = false;
+        let pending = std::mem::take(&mut state.1);
+        drop(state);
+        if !pending.is_empty() {
+            self.append_bytes(pending.as_bytes());
+        }
+    }
+
+    fn append_bytes(&self, bytes: &[u8]) {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        if let Ok(mut f) = OpenOptions::new()
+        let opened = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.path)
-        {
-            let elapsed_us = now().saturating_duration_since(self.began).as_micros();
-            writeln!(
-                f,
-                "[pid {}] {message} [+{elapsed_us} us]",
-                std::process::id()
-            )
-            .ok();
+            .open(&self.path);
+        if let Ok(mut f) = opened {
+            f.write_all(bytes).ok();
         }
+    }
+}
+
+impl Drop for ApplyLog {
+    fn drop(&mut self) {
+        self.flush_and_disable_buffering();
     }
 }
 
@@ -761,6 +879,50 @@ mod tests {
         assert!(staged(store.as_ref()).is_none());
         #[cfg(feature = "win-install")]
         assert!(crate::win_install::read_stage_receipt(&root).is_none());
+
+        std::fs::remove_dir_all(&sb).ok();
+    }
+
+    #[test]
+    fn apply_log_buffered_defers_io_until_flush_and_flushes_on_drop() {
+        let sb =
+            std::env::temp_dir().join(format!("rune-update-apply-log-buf-{}", std::process::id()));
+        std::fs::remove_dir_all(&sb).ok();
+        let updates = sb.join("updates");
+        let log_path = updates.join("apply.log");
+        let pid_prefix = format!("[pid {}] ", std::process::id());
+
+        let log = super::ApplyLog::new_buffered(&updates);
+        log.line("first");
+        log.line("second");
+        assert!(!updates.exists(), "buffered log must not create directory");
+        assert!(!log_path.exists(), "buffered log must not create file");
+
+        log.flush_and_disable_buffering();
+        let after_flush = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = after_flush.lines().collect();
+        assert_eq!(lines.len(), 2, "{after_flush}");
+        assert!(lines[0].starts_with(&format!("{pid_prefix}first [+")));
+        assert!(lines[0].ends_with(" us]"));
+        assert!(lines[1].starts_with(&format!("{pid_prefix}second [+")));
+        assert!(lines[1].ends_with(" us]"));
+
+        log.line("third");
+        let after_third = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(after_third.lines().count(), 3, "{after_third}");
+        assert!(after_third.contains("third [+"));
+        drop(log);
+
+        let updates_drop = sb.join("updates-drop");
+        let drop_path = updates_drop.join("apply.log");
+        {
+            let drop_log = super::ApplyLog::new_buffered(&updates_drop);
+            drop_log.line("on-drop");
+            assert!(!drop_path.exists());
+        }
+        let dropped = std::fs::read_to_string(&drop_path).unwrap();
+        assert!(dropped.starts_with(&format!("{pid_prefix}on-drop [+")));
+        assert!(dropped.ends_with(" us]\n"));
 
         std::fs::remove_dir_all(&sb).ok();
     }

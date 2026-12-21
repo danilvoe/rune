@@ -81,9 +81,10 @@ fn refresh_view_snapshot_into_reuses_plain_capacity_and_never_reuses_secure() {
     assert_eq!(dst.content_revision(), edit.content_revision());
     assert!(dst.certified_text_hash().is_none(), "snapshot refresh must leave certified=false until certified");
 
-    // `reset_for_non_secure_pool` clears text while preserving capacity for plain snapshots.
+    // `reset_for_non_secure_pool` retains text bytes and capacity for plain snapshots so matching
+    // refreshes skip clearing and copying while resetting non-text metadata and cached hashes.
     assert!(dst.reset_for_non_secure_pool());
-    assert!(dst.text.is_empty());
+    assert_eq!(dst.text, edit.text);
     assert_eq!(dst.text.as_ptr(), ptr);
     assert_eq!(dst.text.capacity(), cap);
 
@@ -785,4 +786,207 @@ fn edit_burst_combines_adjacent_splices_into_one_fingerprint_pair_and_last_edit(
     // 7. Secure fields never arm a burst.
     let mut sec = TextEdit::new("secret").secure();
     assert!(sec.begin_edit_burst().is_none());
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn refresh_view_snapshot_grows_wiped_large_empty_buffer_with_guards() {
+    let min_cap = SNAPSHOT_GROW_MIN_CAP;
+    let max_sf = SNAPSHOT_GROW_MAX_SHORTFALL;
+    let ten_mib = 10 * 1024 * 1024;
+
+    // 1. Predicate boundary matrix (raw shortfall `new_len - old_cap` before bounded slack).
+    assert!(!can_grow_wiped_snapshot(true, true, min_cap - 1, min_cap));
+    assert!(!can_grow_wiped_snapshot(true, true, min_cap, min_cap));
+    assert!(!can_grow_wiped_snapshot(false, true, min_cap, min_cap + 1));
+    assert!(!can_grow_wiped_snapshot(true, false, min_cap, min_cap + 1));
+    assert!(!can_grow_wiped_snapshot(true, true, min_cap, min_cap - 1));
+    assert!(can_grow_wiped_snapshot(true, true, min_cap, min_cap + 1));
+    assert!(can_grow_wiped_snapshot(true, true, min_cap, min_cap + max_sf));
+    assert!(!can_grow_wiped_snapshot(true, true, min_cap, min_cap + max_sf + 1));
+    // At 10 MiB, `non_secure_snapshot_capacity(10 MiB + 1)` adds 260 KiB (> 256 KiB after 4 KiB
+    // rounding), while the raw shortfall is 1 byte (or 6,149 bytes) and must qualify.
+    assert!(can_grow_wiped_snapshot(true, true, ten_mib, ten_mib + 1));
+    assert!(can_grow_wiped_snapshot(true, true, ten_mib, ten_mib + 6_149));
+
+    // 2. `wipe` zeroes 100% of a cleared (len == 0) 1 MiB buffer's spare capacity in place.
+    let mut cleared = String::with_capacity(min_cap);
+    cleared.push_str(&"S".repeat(min_cap));
+    cleared.clear();
+    assert!(cleared.is_empty());
+    let (ptr, cap) = (cleared.as_ptr(), cleared.capacity());
+    wipe(&mut cleared);
+    assert!(cleared.is_empty() && cleared.capacity() == cap && cleared.as_ptr() == ptr);
+    // SAFETY: `wipe` wrote volatile zeros across `0..cap` of the live `String` allocation.
+    assert!(unsafe { std::slice::from_raw_parts(ptr, cap) }.iter().all(|&b| b == 0));
+
+    // 3. Parked pooled 1 MiB buffer growing by 1 B and 256 KiB (both uncertified & certified).
+    for (extra, certify) in [(1usize, false), (1, true), (max_sf, false), (max_sf, true)] {
+        let mut edit = TextEdit::new("S".repeat(min_cap));
+        let mut dst = edit.view_snapshot();
+        assert_eq!(dst.text.capacity(), min_cap);
+        assert!(dst.reset_for_non_secure_pool());
+        assert!(dst.text.len() == min_cap && dst.text.capacity() == min_cap);
+        edit.set_caret(0);
+        edit.insert(&"Q".repeat(extra));
+        edit.set_selection(2, 7);
+        let want_cap = non_secure_snapshot_capacity(edit.text.len());
+        if certify {
+            edit.refresh_view_snapshot_certified_into(&mut dst);
+            assert_eq!(dst.certified_text_hash(), Some(TextEdit::hash_bytes(edit.text.as_bytes())));
+        } else {
+            edit.refresh_view_snapshot_into(&mut dst);
+            assert!(dst.certified_text_hash().is_none());
+        }
+        assert_eq!(dst.text, edit.text);
+        assert_eq!((dst.anchor, dst.focus), (edit.anchor, edit.focus));
+        assert!(dst.text.capacity() >= want_cap, "extra={extra}: cap {} < {want_cap}", dst.text.capacity());
+        assert_eq!(dst.text.capacity(), want_cap, "extra={extra}: expected reserve_exact capacity");
+    }
+
+    // 4. Shortfall > 256 KiB, cap < 1 MiB, and non-pooled non-empty dst take the fresh replace path
+    //    (old allocation stays live until after `String::with_capacity`, so ptr strictly differs).
+    for (base_cap, extra, clear_first) in [
+        (min_cap, max_sf + 1, true),
+        (min_cap - 1, 1, true),
+        (min_cap, 1, false),
+    ] {
+        let mut edit = TextEdit::new("A".repeat(base_cap));
+        let mut dst = edit.view_snapshot();
+        if clear_first {
+            assert!(dst.reset_for_non_secure_pool());
+        }
+        let old_ptr = dst.text.as_ptr();
+        edit.insert(&"B".repeat(extra));
+        edit.refresh_view_snapshot_into(&mut dst);
+        assert_ne!(dst.text.as_ptr(), old_ptr, "base={base_cap} extra={extra} clear={clear_first}");
+        assert_eq!(dst.text, edit.text);
+        assert_eq!(dst.text.capacity(), non_secure_snapshot_capacity(edit.text.len()));
+    }
+
+    // 5. Secure source/destination keep the early return untouched; exact-fit and shrink unchanged.
+    let mut sec = TextEdit::new("S".repeat(min_cap + 4)).secure();
+    let mut dst_plain = TextEdit::new("P".repeat(min_cap));
+    assert!(dst_plain.reset_for_non_secure_pool());
+    let plain_ptr = dst_plain.text.as_ptr();
+    sec.refresh_view_snapshot_into(&mut dst_plain);
+    assert!(dst_plain.is_secure() && dst_plain.certified_text_hash().is_none());
+    assert_ne!(dst_plain.text.as_ptr(), plain_ptr);
+    let mut dst_sec = TextEdit::new("X".repeat(min_cap)).secure();
+    let sec_ptr = dst_sec.text.as_ptr();
+    sec.set_secure(false);
+    sec.refresh_view_snapshot_into(&mut dst_sec);
+    assert!(!dst_sec.is_secure() && dst_sec.text == sec.text && dst_sec.text.as_ptr() != sec_ptr);
+
+    let mut exact = TextEdit::new("E".repeat(min_cap));
+    let mut exact_dst = exact.view_snapshot();
+    assert!(exact_dst.reset_for_non_secure_pool());
+    let exact_ptr = exact_dst.text.as_ptr();
+    exact.refresh_view_snapshot_into(&mut exact_dst);
+    assert_eq!((exact_dst.text.as_ptr(), exact_dst.text.capacity()), (exact_ptr, min_cap));
+    exact.replace_text("tiny");
+    exact.refresh_view_snapshot_into(&mut exact_dst);
+    assert_eq!(exact_dst.text.capacity(), 4096);
+    exact.replace_text("");
+    exact.refresh_view_snapshot_into(&mut exact_dst);
+    assert_eq!(exact_dst.text.capacity(), 4096);
+    exact.replace_text(&"z".repeat(200 * 1024));
+    exact.refresh_view_snapshot_into(&mut exact_dst);
+    assert!(exact_dst.text.capacity() >= 200 * 1024);
+    exact.replace_text("");
+    exact.refresh_view_snapshot_into(&mut exact_dst);
+    assert_eq!(exact_dst.text.capacity(), 0);
+    assert!(exact_dst.text.is_empty());
+}
+
+#[test]
+fn parked_pool_reset_retains_text_and_refresh_reuses_unchanged_bytes() {
+    let mut edit = TextEdit::new("aXXd");
+    edit.set_selection(1, 3);
+    edit.insert("bc");
+    edit.focused = true;
+    assert_eq!(edit.text, "abcd");
+    assert!(edit.content_revision() > 0 && edit.last_edit().is_some());
+    let h_abcd = TextEdit::hash_bytes(b"abcd");
+
+    let mut dst = edit.view_snapshot_certified();
+    let (ptr, cap) = (dst.text.as_ptr(), dst.text.capacity());
+    assert_eq!(dst.certified_text_hash(), Some(h_abcd));
+    assert!(!dst.content_rev.is_pooled());
+
+    // Non-secure pool reset keeps text bytes and capacity while clearing state and certified hash.
+    assert!(dst.reset_for_non_secure_pool());
+    assert!(dst.content_rev.is_pooled());
+    assert_eq!((dst.text.as_str(), dst.text.as_ptr(), dst.text.capacity()), ("abcd", ptr, cap));
+    assert_eq!(dst.certified_text_hash(), None);
+    assert_eq!((dst.anchor, dst.focus, dst.focused, dst.content_revision()), (0, 0, false, 0));
+    assert!(dst.last_edit().is_none() && dst.prev_edit().is_none());
+
+    // Certified refresh with identical bytes keeps allocation, text, and certified hash, and
+    // restores all metadata fields from `edit`.
+    edit.refresh_view_snapshot_certified_into(&mut dst);
+    assert!(!dst.content_rev.is_pooled());
+    assert_eq!((dst.text.as_str(), dst.text.as_ptr(), dst.text.capacity()), ("abcd", ptr, cap));
+    assert_eq!(dst.certified_text_hash(), Some(h_abcd));
+    assert_eq!(dst.content_revision(), edit.content_revision());
+    assert_eq!((dst.anchor, dst.focus, dst.focused), (edit.anchor, edit.focus, true));
+
+    // Uncertified refresh strips certification even when reusing matching certified bytes.
+    edit.refresh_view_snapshot_into(&mut dst);
+    assert_eq!((dst.text.as_ptr(), dst.text.capacity()), (ptr, cap));
+    assert_eq!(dst.certified_text_hash(), None);
+
+    // Certified refresh on an uncertified matching buffer computes and stamps the hash in place.
+    edit.refresh_view_snapshot_certified_into(&mut dst);
+    assert_eq!((dst.text.as_ptr(), dst.text.capacity()), (ptr, cap));
+    assert_eq!(dst.certified_text_hash(), Some(h_abcd));
+
+    // In-place same-length mutation on `edit` is detected and rehashed into the same allocation.
+    edit.text.replace_range(2..3, "x");
+    let h_abxd = TextEdit::hash_bytes(b"abxd");
+    assert_ne!(h_abxd, h_abcd);
+    edit.refresh_view_snapshot_certified_into(&mut dst);
+    assert_eq!((dst.text.as_str(), dst.text.as_ptr(), dst.text.capacity()), ("abxd", ptr, cap));
+    assert_eq!(dst.certified_text_hash(), Some(h_abxd));
+
+    // Same-length in-place mutation of a certified `dst` must never yield a stale hash, either on
+    // a direct refresh or after `reset_for_non_secure_pool` (when `edit` matches the new bytes).
+    dst.text.replace_range(2..3, "y");
+    edit.text.replace_range(2..3, "y");
+    let h_abyd = TextEdit::hash_bytes(b"abyd");
+    assert_ne!(h_abyd, h_abxd);
+    edit.refresh_view_snapshot_certified_into(&mut dst);
+    assert_eq!((dst.text.as_ptr(), dst.certified_text_hash()), (ptr, Some(h_abyd)));
+
+    dst.text.replace_range(2..3, "z");
+    assert!(dst.reset_for_non_secure_pool());
+    assert_eq!(dst.certified_text_hash(), None);
+    edit.text.replace_range(2..3, "z");
+    let h_abzd = TextEdit::hash_bytes(b"abzd");
+    assert_ne!(h_abzd, h_abyd);
+    edit.refresh_view_snapshot_certified_into(&mut dst);
+    assert_eq!((dst.text.as_ptr(), dst.certified_text_hash()), (ptr, Some(h_abzd)));
+
+    // Chunked (> 32 KiB) fused equality + hash matches full hash and catches a tail mismatch.
+    let mut big = TextEdit::new("m".repeat(40 * 1024));
+    let mut big_dst = big.view_snapshot_certified();
+    let big_ptr = big_dst.text.as_ptr();
+    assert!(big_dst.reset_for_non_secure_pool());
+    big.refresh_view_snapshot_certified_into(&mut big_dst);
+    assert_eq!((big_dst.text.as_ptr(), big_dst.certified_text_hash()), (big_ptr, Some(TextEdit::hash_bytes(big.text.as_bytes()))));
+    let tail = big.text.len() - 1;
+    big.text.replace_range(tail..=tail, "n");
+    big.refresh_view_snapshot_certified_into(&mut big_dst);
+    assert_eq!((big_dst.text.as_ptr(), big_dst.certified_text_hash()), (big_ptr, Some(TextEdit::hash_bytes(big.text.as_bytes()))));
+
+    // Non-direct-display model with matching bytes keeps allocation but clears certification.
+    edit.set_concealed(vec![0..1]);
+    edit.refresh_view_snapshot_certified_into(&mut dst);
+    assert_eq!((dst.text.as_ptr(), dst.text.capacity()), (ptr, cap));
+    assert_eq!(dst.certified_text_hash(), None);
+
+    // Secure snapshot refuses pool reset without modification; caller drop wipes it.
+    let mut sec = TextEdit::new("abcd").secure();
+    assert!(!sec.reset_for_non_secure_pool());
+    assert_eq!(sec.text, "abcd");
 }

@@ -105,12 +105,35 @@ impl GpuSurface {
     })
 }
 
+#[inline]
 #[doc(hidden)] pub fn run_with_window(
     has_playground: bool,
     spec_size: (f32, f32),
     args: Args,
     scale: f32,
     build: impl FnOnce(&Args, f32, bool, HeadlessWake) -> Result<HostedWindow, StartError>,
+) -> Result<(), StartError> {
+    let mut build = Some(build);
+    run_with_window_dyn(
+        has_playground,
+        spec_size,
+        args,
+        scale,
+        &mut |args: &Args, scale: f32, dark: bool, wake: HeadlessWake| {
+            build
+                .take()
+                .expect("headless plan window builder runs once")(args, scale, dark, wake)
+        },
+    )
+}
+
+#[inline(never)]
+fn run_with_window_dyn(
+    has_playground: bool,
+    spec_size: (f32, f32),
+    args: Args,
+    scale: f32,
+    build: &mut dyn FnMut(&Args, f32, bool, HeadlessWake) -> Result<HostedWindow, StartError>,
 ) -> Result<(), StartError> {
     let plan_path = args.plan.clone().ok_or_else(|| StartError::Headless("missing --plan path".into()))?;
     let raw_text = read_plan_source(&plan_path).map_err(StartError::Headless)?;
@@ -355,6 +378,9 @@ impl GpuSurface {
     }
     for req in win.app.rt_mut().host.take_path_requests() {
         eprintln!("rune: {} {} (headless: not opened)", req.action.verb(), req.path.display());
+    }
+    for path in win.app.rt_mut().host.take_quick_look_requests() {
+        eprintln!("rune: quick_look_path {} (headless: not previewed)", path.display());
     }
     for req in win.app.rt_mut().host.take_open_with_requests() {
         let paths: Vec<_> = req.paths.iter().map(|p| p.display().to_string()).collect();

@@ -303,7 +303,7 @@ mod tests {
     use crate::platform::ios::edit_actions::EditAction;
     use crate::platform::ios::keys::MappedKey;
     use crate::platform::ios::picker::IosModalPick;
-    use crate::platform::ios::text::session::SessionSnapshot;
+    use crate::platform::ios::text::session::{ActiveSession, SessionSnapshot};
     use crate::popup_menu::Show as PopupShow;
     use crate::runtime::selection::touch_ui::{Handle, TouchSelectionSnapshot};
     use crate::runtime::{AppDriver, KeyboardEdit, KeyboardTarget, PointerTarget, RuntimeCore, Waker};
@@ -330,6 +330,8 @@ mod tests {
             _dark: bool,
             _safe_area: [f32; 4],
             _keyboard_inset: f32,
+            _visible: bool,
+            _active: bool,
             _wake: Waker,
         ) -> Result<(), String> {
             self.attach_calls.fetch_add(1, Ordering::SeqCst);
@@ -463,7 +465,7 @@ mod tests {
         fn has_open_text_menu(&self) -> bool { false }
         fn open_selection_text_menu(&mut self) -> bool { false }
         fn resolve_text_menu(&mut self, _picked: Option<&str>) {}
-        fn sample_text_session(&mut self) -> Option<SessionSnapshot> { None }
+        fn sample_text_session(&mut self, _previous: Option<&ActiveSession>) -> Option<SessionSnapshot> { None }
         fn queue_keyboard_edit(&mut self, _target: KeyboardTarget, _edit: KeyboardEdit) {}
         fn queue_keyboard_closed(&mut self, _target: KeyboardTarget) {}
         fn frame_at(&mut self, _at: Instant) -> Option<FrameSummary> { None }

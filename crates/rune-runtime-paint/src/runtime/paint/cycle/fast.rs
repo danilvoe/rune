@@ -12,11 +12,11 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 use crate::live::{LatchOp, LiveValue, Property};
-use crate::render::{KIND_LAYER, KIND_LAYER_END, KIND_RECT, Kind};
+use crate::render::Kind;
 
 use super::*;
 
-const VIS_MARGIN: f32 = 1e-5;
+pub(super) const VIS_MARGIN: f32 = 1e-5;
 const CULL_MARGIN: f32 = 1e-6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,11 +43,11 @@ const CULL_MARGIN: f32 = 1e-6;
 }
 
 #[derive(Clone, Copy)]
-struct LeafAlphaGuard {
-    fill_base_a: f32,
-    border_base_a: f32,
-    fill_above: bool,
-    border_above: bool,
+pub(super) struct LeafAlphaGuard {
+    pub(super) fill_base_a: f32,
+    pub(super) border_base_a: f32,
+    pub(super) fill_above: bool,
+    pub(super) border_above: bool,
 }
 
 #[doc(hidden)] pub struct OpacityTrackSlot {
@@ -68,16 +68,26 @@ struct LeafAlphaGuard {
     scales_paint_opacity: bool,
     #[doc(hidden)] pub kind: SlotKind,
     descendants: Vec<(usize, f32, f32, bool)>,
-    invalidated_keep: bool,
+    pub(super) invalidated_keep: bool,
     #[doc(hidden)] pub has_rewind_target: bool,
-    rewind_exact: bool,
+    pub(super) rewind_exact: bool,
 }
 
+#[derive(Default)]
 #[doc(hidden)] pub struct OpacityPlan {
     #[doc(hidden)] pub track_updates: Vec<(usize, f32)>,
     #[doc(hidden)] pub live_updates: Vec<(usize, f32)>,
+    #[doc(hidden)] pub fill_updates: Vec<(usize, [f32; 4])>,
     #[doc(hidden)] pub any_live_active: bool,
     #[doc(hidden)] pub touched_live_lane: bool,
+}
+
+impl OpacityPlan {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.track_updates.clear(); self.live_updates.clear(); self.fill_updates.clear();
+        self.any_live_active = false; self.touched_live_lane = false;
+    }
 }
 
 #[inline]
@@ -103,7 +113,7 @@ struct LeafAlphaGuard {
 }
 
 #[inline]
-fn alpha_same_side(base_a: f32, o: f32, was_above: bool) -> bool {
+pub(super) fn alpha_same_side(base_a: f32, o: f32, was_above: bool) -> bool {
     if base_a <= 0.0 { return !was_above; }
     let a = base_a * o;
     if was_above { a > 0.0005 + CULL_MARGIN } else { a < 0.0005 - CULL_MARGIN }
@@ -134,12 +144,12 @@ impl OpacityTrackSlot {
     #[inline]
     #[doc(hidden)] pub fn holds(&self, instances: &[Instance]) -> bool {
         match &self.kind {
-            SlotKind::Rect { at, rect, .. } => instances.get(*at).is_some_and(|q| q.rect == *rect && q.params[1] == KIND_RECT),
+            SlotKind::Rect { at, rect, .. } => instances.get(*at).is_some_and(|q| q.rect == *rect && q.kind() == Some(Kind::Rect)),
             SlotKind::Layer { at, end, rect } => {
-                instances.get(*at).is_some_and(|q| q.rect == *rect && q.params[1] == KIND_LAYER)
-                    && instances.get(*end).is_some_and(|q| q.params[1] == KIND_LAYER_END)
+                instances.get(*at).is_some_and(|q| q.rect == *rect && q.kind() == Some(Kind::Layer))
+                    && instances.get(*end).is_some_and(|q| q.kind() == Some(Kind::LayerEnd))
             }
-            SlotKind::Instances(items) => items.iter().all(|it| instances.get(it.at).is_some_and(|q| q.rect == it.rect && q.params[1] == it.kind)),
+            SlotKind::Instances(items) => items.iter().all(|it| instances.get(it.at).is_some_and(|q| q.rect == it.rect && q.kind() == Kind::from_f32(it.kind))),
         }
     }
 
@@ -265,7 +275,7 @@ impl PaintStateCycleFastExt for paint_state::PaintState {
         let Some(ot) = self.keep.or_insert().cycles.open_track.take() else { return };
         let c = &self.keep.or_init().cycles;
         let now_counts = [
-            c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
+            c.icons.len(), c.slots.len() + c.sequences.len(), c.rotations.len(), c.slides.len(),
             c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(), self.layer_drop_shadows.len(), self.backdrop_filters.len(), self.effect_backdrops.len(),
         ];
         if ot.disqualified || now_counts != ot.counts { return; }
@@ -306,8 +316,8 @@ impl PaintStateCycleFastExt for paint_state::PaintState {
                 return;
             }
         } else {
-            let ok = instances.get(start).is_some_and(|q| q.params[1] == KIND_LAYER)
-                && instances.get(before).is_some_and(|q| q.params[1] == KIND_LAYER_END)
+            let ok = instances.get(start).is_some_and(|q| q.kind() == Some(Kind::Layer))
+                && instances.get(before).is_some_and(|q| q.kind() == Some(Kind::LayerEnd))
                 && instances[start + 1..before].iter().all(|q| match q.kind() {
                     Some(Kind::Effect | Kind::BackdropBlur) | None => false,
                     Some(Kind::Layer) => q.params[3] == 0.0 && q.params[2] == 0.0 && q.border[1] == 0.0,
@@ -344,9 +354,12 @@ impl PaintStateCycleFastExt for paint_state::PaintState {
 impl PaintCycleFastCoreExt for RuntimeCore {
     #[inline]
     fn wants_leaf_opacity_slot(&self, i: usize) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if let Some(l) = n.looping.as_deref() {
-            return matches!(l.kind, rune_motion::LoopKind::OpacityCycle(_));
+            return matches!(
+                l.kind,
+                rune_motion::LoopKind::OpacityCycle(_) | rune_motion::LoopKind::Sequence(_)
+            );
         }
         if n.live.is_empty() && self.scene.store().active_len() == 0 {
             return false;
@@ -355,9 +368,11 @@ impl PaintCycleFastCoreExt for RuntimeCore {
     }
 
     fn maybe_open_track_layer(&mut self, info: &CycleLayerOpen) {
-        let n = &self.tree.nodes[info.node];
+        let n = self.tree.node(info.node);
         let Some(source) = opacity_slot_source(&self.scene, n) else { return };
-        if self.paint.keep.or_init().cycles.open_cycle.is_some() {
+        if self.paint.keep.or_init().cycles.open_cycle.is_some()
+            || self.paint.keep.or_init().cycles.open_sequence.is_some()
+        {
             self.paint.keep.or_insert().cycles.disqualify_open("a cycle with a nested track");
             return;
         }
@@ -383,7 +398,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         let end = super::super::slide::subtree_end(&self.tree.nodes, info.node);
         let c = &self.paint.keep.or_init().cycles;
         let counts = [
-            c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
+            c.icons.len(), c.slots.len() + c.sequences.len(), c.rotations.len(), c.slides.len(),
             c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(), self.paint.layer_scroll_fade_blurs.len(), self.paint.layer_drop_shadows.len(), self.paint.backdrop_filters.len(), self.paint.effect_backdrops.len(),
         ];
         self.paint.keep.or_insert().cycles.open_track = Some(OpenTrackLayer {
@@ -394,12 +409,13 @@ impl PaintCycleFastCoreExt for RuntimeCore {
     }
 
     fn maybe_record_leaf_track(&mut self, info: &LeafCycleInfo) {
-        let end = super::super::slide::subtree_end(&self.tree.nodes, info.node);
         // Never record a parent whose children were `.raise()`d / lifted into a separate paint slot.
-        if end != info.node + 1 { return; }
-        let n = &self.tree.nodes[info.node];
+        if crate::runtime::paint::helpers::tree_has_child(&self.tree, info.node) { return; }
+        let n = self.tree.node(info.node);
         let Some(source) = opacity_slot_source(&self.scene, n) else { return };
-        if self.paint.keep.or_init().cycles.open_cycle.is_some() {
+        if self.paint.keep.or_init().cycles.open_cycle.is_some()
+            || self.paint.keep.or_init().cycles.open_sequence.is_some()
+        {
             self.paint.keep.or_insert().cycles.disqualify_open("a cycle with a nested track");
             return;
         }
@@ -410,7 +426,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         if !info.eligible || self.reduced_motion || self.paint.keep.or_init().cycles.open.is_some()
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
             || self.paint.node_animated_icon || self.paint.keep.or_init().cycles.icons.len() != info.icon_start
-            || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 || n.vis.slant != 0.0 || n.vis.has_layer_affine() || presented_press_scale_xy(&self.scene, n).is_some() || has_presented_3d(&self.scene, n)
+            || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 || n.vis.slant != 0.0 || n.vis.has_layer_affine() || presented_press_scale_xy(&self.scene, n, self.tree.geom(&self.commit.layout).target(&self.tree.nodes, info.node)).is_some() || has_presented_3d(&self.scene, n)
             || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id) || n.vis.outline.is_some() || n.vis.has_shape()
             || n.vis.grid.is_some() || n.input.is_some() || node_blocks_cycle(n)
             || n.text_spec().is_some_and(|t| t.positioned().is_some())
@@ -428,7 +444,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             && inst_end == info.primitive_start + 1 && info.content_start == inst_end
             && {
                 let q = &self.instances[info.primitive_start];
-                q.params[1] == KIND_RECT && q.params[0] == 0.0
+                q.kind() == Some(Kind::Rect) && q.params[0] == 0.0
                     && q.params[3].to_bits() == info.o.to_bits()
                     && q.fill.map(f32::to_bits) == info.fill_base.map(|c| (c * info.o).to_bits())
             };
@@ -456,7 +472,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         let has_rewind_target = n.key.is_some() || n.trace_name.is_some();
         let rewind_exact = !has_rewind_target || pinh_opacity == 1.0;
         self.paint.keep.or_insert().cycles.track_slots.push(OpacityTrackSlot {
-            node: info.node, node_id: n.id, end, source, layer_opacity: 1.0,
+            node: info.node, node_id: n.id, end: info.node + 1, source, layer_opacity: 1.0,
             pinh_paint_opacity: info.pinh_paint_opacity, pinh_opacity, hairline_alpha: info.hairline_alpha,
             fold_scale: 1.0, from_folded_layer: false, must_stay_isolated: false,
             o_side_lock, leaf_alpha, hit_scale: pinh_opacity, scales_paint_opacity: true,
@@ -486,122 +502,125 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         else { None }
     }
 
-    fn plan_opacity_slots(&mut self, wall: f64, t: f64, want_live_tween: bool) -> Result<OpacityPlan, &'static str> {
-        let mut plan = OpacityPlan {
-            track_updates: Vec::new(), live_updates: Vec::new(),
-            any_live_active: false, touched_live_lane: false,
-        };
-        let has_track_src = (self.motion.anim_sources() & AnimSource::TRACKS) != 0;
-        let running = self.scene.store().running();
-        if self.scene.store().has_pending_sets() { return Err("motion: a track"); }
-        if running || has_track_src {
-            let slots = &self.paint.keep.or_init().cycles.track_slots;
-            if self.frame.live_size_springs
-                || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty() || slots.is_empty()
-            {
-                return Err("motion: a track");
-            }
-            let store = self.scene.store();
-            for (node_id, prop_id) in store.active() {
-                if prop_id != rune_motion::prop::OPACITY.id { return Err("motion: a track"); }
-                let idx = slots.iter().position(|s| s.node_id == node_id && s.source == OpacitySource::Track)
-                    .ok_or("motion: a track")?;
-                let raw = store.sample_if_moving_at(node_id, rune_motion::prop::OPACITY, t)
-                    .ok_or("motion: a track")?;
-                let v = raw.clamp(0.0, 1.0);
-                if !slots[idx].accepts(v) { return Err("motion: a track"); }
-                plan.track_updates.push((idx, v));
-            }
-            if running && plan.track_updates.is_empty() { return Err("motion: a track"); }
-        }
-        if want_live_tween {
-            // Never drain external `live_wake()` publishers (spell-check, LCD pipelines, video,
-            // direct `Live::set`, `LiveText`, etc.): refuse whenever the shared atomic is set.
-            if self.frame.live.waker().visible_pending()
-                || !self.frame.live.dirty()
-                || self.tree.has_live_pixels
-                || self.tree.has_pixel_aspect
-                || self.frame.live_size_springs
-                || !self.frame.has_live_subscriptions()
-                || !self.motion.flying.is_empty()
-                || !self.scene.exiting().is_empty()
-                || !self.has_live_opacity_slots()
-            {
-                return Err("a live value");
-            }
-            let lists = self.node_lists();
-            let slots = &self.paint.keep.or_init().cycles.track_slots;
-            for &i in &lists.live {
-                let node = &self.tree.nodes[i];
-                if let Some(lt) = node.text().and_then(|t| t.cold.live.as_ref())
-                    && lt.is_dirty(node.cold.get().and_then(|c| c.live_text_seen))
-                    && !crate::runtime::selectable::freeze::has_frozen_live_node(&self.edit.selectable.frozen_texts, node)
-                {
-                    return Err("a live value");
+    fn plan_opacity_slots_into(&mut self, wall: f64, t: f64, want_live_tween: bool, plan: &mut OpacityPlan, offset_plan: &mut offset::OffsetPlan) -> Result<(), &'static str> {
+        plan.clear(); offset_plan.track_updates.clear(); offset_plan.live_updates.clear();
+        let mut lookup = SlotLookup::take(&mut self.paint.keep);
+        let res: Result<(), &'static str> = (|| {
+            let has_track_src = (self.motion.anim_sources() & AnimSource::TRACKS) != 0;
+            let running = self.scene.store().running();
+            if self.scene.store().has_pending_sets() { return Err("motion: a track"); }
+            if running || has_track_src {
+                let (slots, offsets, fill_slots) = { let c = &self.paint.keep.or_init().cycles; (&c.track_slots, &c.offsets, &c.fill_slots) };
+                if self.frame.live_size_springs || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
+                    || (slots.is_empty() && offsets.is_empty() && fill_slots.is_empty())
+                { return Err("motion: a track"); }
+                let store = self.scene.store();
+                let multi = store.active_len() > 1;
+                for (node_id, prop_id) in store.active() {
+                    if prop_id == rune_motion::prop::OPACITY.id {
+                        let idx = lookup.find(0, slots, multi, (0, node_id.0), |s| (s.source == OpacitySource::Track).then_some((0, s.node_id.0))).ok_or("motion: a track")?;
+                        let v = store.sample_if_moving_at(node_id, rune_motion::prop::OPACITY, t).ok_or("motion: a track")?.clamp(0.0, 1.0);
+                        if !slots[idx].accepts(v) { return Err("motion: a track"); }
+                        plan.track_updates.push((idx, v));
+                    } else if prop_id == rune_motion::prop::OFFSET.id {
+                        let idx = lookup.find(1, offsets, multi, (0, node_id.0), |s| (s.source == offset::OffsetSource::Track).then_some((0, s.node_id.0))).ok_or("motion: a track")?;
+                        let raw = store.sample_if_moving_at(node_id, rune_motion::prop::OFFSET, t).ok_or("motion: a track")?;
+                        offset_plan.track_updates.push(self.plan_offset_step(idx, [raw.x, raw.y]).ok_or("motion: a track")?);
+                    } else if prop_id == crate::runtime::motion::props::P_FILL.id {
+                        let idx = lookup.find(2, fill_slots, multi, (0, node_id.0), |s| Some((0, s.node_id.0))).ok_or("motion: a track")?;
+                        let fs = &fill_slots[idx];
+                        if fs.overlaps_host_dots(self) { return Err("motion: a track"); }
+                        let color = store.sample_if_moving_at(node_id, crate::runtime::motion::props::P_FILL, t).ok_or("motion: a track")?;
+                        plan.fill_updates.push((idx, fs.plan_color(color, self.paint.srgb_blend).ok_or("motion: a track")?));
+                    } else { return Err("motion: a track"); }
                 }
-                if node.vis.cold.get().and_then(|vc| vc.shader.as_ref()).is_some_and(|sh| sh.live_sources().next().is_some()) {
-                    return Err("a live value");
-                }
-                for bound in &node.live {
-                    let (op, active) = bound.peek_read(&self.frame.live_clock, wall);
-                    if op.is_none() && !active { continue; }
-                    if !self.scene.contains(node.id)
-                        || bound.property != Property::Opacity
-                        || !bound.is_tween()
-                        || bound.enter.is_some()
-                        || bound.leave.is_some()
-                        || bound.seen.is_none()
-                        || !active
-                    {
+                if running && plan.track_updates.is_empty() && offset_plan.track_updates.is_empty() && plan.fill_updates.is_empty() { return Err("motion: a track"); }
+            }
+            if want_live_tween {
+                // Never drain external `live_wake()` publishers (spell-check, LCD pipelines, video,
+                // direct `Live::set`, `LiveText`, etc.): refuse whenever the shared atomic is set.
+                if self.frame.live.waker().visible_pending() || !self.frame.live.dirty()
+                    || self.tree.has_live_pixels || self.tree.has_pixel_aspect || self.frame.live_size_springs
+                    || !self.frame.has_live_subscriptions() || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
+                    || (!self.has_live_opacity_slots() && !self.has_live_offset_slots())
+                { return Err("a live value"); }
+                let lists = self.node_lists();
+                let (slots, offsets) = { let c = &self.paint.keep.or_init().cycles; (&c.track_slots, &c.offsets) };
+                let live_multi = lists.live.len() > 1;
+                for &i in &lists.live {
+                    let node = self.tree.node(i);
+                    if let Some(lt) = node.text().and_then(|t| t.cold.live.as_ref())
+                        && lt.is_dirty(node.cold.get().and_then(|c| c.live_text_seen))
+                        && !crate::runtime::selectable::freeze::has_frozen_live_node(&self.edit.selectable.frozen_texts, node)
+                    { return Err("a live value"); }
+                    if node.vis.cold.get().and_then(|vc| vc.shader.as_ref()).is_some_and(|sh| sh.live_sources().next().is_some()) {
                         return Err("a live value");
                     }
-                    let idx = slots.iter().position(|s| s.node == i && s.source == OpacitySource::LiveTween)
-                        .ok_or("a live value")?;
-                    plan.any_live_active = true;
-                    if let Some(op) = op {
-                        let v = decode_opacity_op(op);
-                        if !slots[idx].accepts(v) { return Err("a live value"); }
-                        plan.live_updates.push((idx, v));
+                    let multi = live_multi || node.live.len() > 2;
+                    for bound in &node.live {
+                        let (op, active) = bound.peek_read(&self.frame.live_clock, wall);
+                        if op.is_none() && !active { continue; }
+                        let (is_opacity, is_offset) = (bound.property == Property::Opacity, bound.property == Property::Offset);
+                        if !self.scene.contains(node.id) || (!is_opacity && !is_offset)
+                            || !bound.is_tween() || bound.enter.is_some() || bound.leave.is_some() || bound.seen.is_none() || !active
+                        { return Err("a live value"); }
+                        plan.any_live_active = true;
+                        if is_opacity {
+                            let idx = lookup.find(3, slots, multi, (i, 0), |s| (s.source == OpacitySource::LiveTween).then_some((s.node, 0))).ok_or("a live value")?;
+                            if let Some(op) = op {
+                                let v = decode_opacity_op(op);
+                                if !slots[idx].accepts(v) { return Err("a live value"); }
+                                plan.live_updates.push((idx, v));
+                            }
+                        } else {
+                            let idx = lookup.find(4, offsets, multi, (i, 0), |s| (s.source == offset::OffsetSource::LiveTween).then_some((s.node, 0))).ok_or("a live value")?;
+                            if let Some(op) = op {
+                                let off = offset::decode_offset_op(op);
+                                offset_plan.live_updates.push(self.plan_offset_step(idx, off).ok_or("a live value")?);
+                            }
+                        }
+                    }
+                }
+                if !plan.any_live_active { return Err("a live value"); }
+                plan.touched_live_lane = true;
+            }
+            if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty()) && self.tree.has_drawn_layout() {
+                let lists = self.node_lists();
+                let slots = &self.paint.keep.or_init().cycles.track_slots;
+                if !lists.on_visible.is_empty() {
+                    for &(idx, _) in plan.track_updates.iter().chain(&plan.live_updates) {
+                        let s = &slots[idx];
+                        if sorted_has_in_range(&lists.on_visible, s.node, s.end) {
+                            return Err(if s.source == OpacitySource::LiveTween { "a live value" } else { "motion: a track" });
+                        }
                     }
                 }
             }
-            if !plan.any_live_active { return Err("a live value"); }
-            plan.touched_live_lane = true;
-        }
-        if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty()) && self.tree.has_drawn_layout() {
-            let lists = self.node_lists();
-            let slots = &self.paint.keep.or_init().cycles.track_slots;
-            if !lists.on_visible.is_empty() {
+            if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty()) && self.motion.rewind_recording() {
+                let slots = &self.paint.keep.or_init().cycles.track_slots;
                 for &(idx, _) in plan.track_updates.iter().chain(&plan.live_updates) {
-                    let s = &slots[idx];
-                    if lists.on_visible.iter().any(|&oi| oi >= s.node && oi < s.end) {
-                        return Err(if s.source == OpacitySource::LiveTween { "a live value" } else { "motion: a track" });
-                    }
+                    if slots[idx].has_rewind_target && !slots[idx].rewind_exact { return Err("rewind: keyed opacity"); }
                 }
             }
-        }
-        if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty())
-            && self.motion.rewind_recording()
-        {
-            let slots = &self.paint.keep.or_init().cycles.track_slots;
-            for &(idx, _) in plan.track_updates.iter().chain(&plan.live_updates) {
-                if slots[idx].has_rewind_target && !slots[idx].rewind_exact {
-                    return Err("rewind: keyed opacity");
-                }
-            }
-        }
-        Ok(plan)
+            Ok(())
+        })();
+        lookup.restore(&mut self.paint.keep);
+        res
     }
 
     fn predict_opacity_plan(&self, plan: &OpacityPlan, predicted: &mut [Instance]) {
-        let slots = &self.paint.keep.or_init().cycles.track_slots;
+        let c = &self.paint.keep.or_init().cycles;
         for &(idx, v) in plan.track_updates.iter().chain(&plan.live_updates) {
-            slots[idx].apply(v, predicted);
+            c.track_slots[idx].apply(v, predicted);
+        }
+        for &(idx, fill) in &plan.fill_updates {
+            predicted[c.fill_slots[idx].at].fill = fill;
         }
     }
 
-    fn apply_opacity_plan(&mut self, plan: &OpacityPlan, wall: f64, patched: &mut Vec<u32>) {
+    fn apply_opacity_plan(&mut self, plan: &OpacityPlan, offset_plan: &offset::OffsetPlan, wall: f64, patched: &mut Vec<u32>) {
         let mut applied_live = false;
+        let mut offset_commits: Vec<offset::OffsetStep> = Vec::new();
         if plan.touched_live_lane {
             // Never call `take_live_wake()`: leave the shared external `Wake` atomic untouched.
             let began = self.frame.live.latch_begin(false, self.frame.has_live_subscriptions());
@@ -617,7 +636,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                     (s.node, s.node_id)
                 };
                 let mut v_commit = None;
-                if let Some(rare) = self.tree.nodes[node_idx].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                if let Some(rare) = self.tree.node_mut(node_idx).cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
                     for bound in &mut rare.live {
                         if bound.property == Property::Opacity && bound.is_tween() && bound.enter.is_none() && bound.leave.is_none() {
                             let prev_seen = bound.seen;
@@ -649,6 +668,37 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                     applied_live = true;
                 }
             }
+            for &step in &offset_plan.live_updates {
+                if self.frame.live.waker().visible_pending() { need_rearm = true; break; }
+                let (node_idx, node_id) = {
+                    let s = &self.paint.keep.or_init().cycles.offsets[step.slot_idx];
+                    (s.node, s.node_id)
+                };
+                let mut commit = false;
+                if let Some(rare) = self.tree.node_mut(node_idx).cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                    for bound in &mut rare.live {
+                        if bound.property == Property::Offset && bound.is_tween() && bound.enter.is_none() && bound.leave.is_none() {
+                            let prev_seen = bound.seen;
+                            let (op, act) = bound.read(&self.frame.live_clock, wall);
+                            if let Some(op) = op {
+                                if act && offset::decode_offset_op(op).map(f32::to_bits) == step.next_off.map(f32::to_bits) {
+                                    commit = true;
+                                    active_now = true;
+                                } else {
+                                    bound.seen = prev_seen;
+                                    need_rearm = true;
+                                }
+                            } else if act { active_now = true; } else { need_rearm = true; }
+                            break;
+                        }
+                    }
+                }
+                if commit {
+                    self.scene.snap(node_id, rune_motion::prop::OFFSET, rune_motion::Vec2::new(step.next_off[0], step.next_off[1]));
+                    offset_commits.push(step);
+                    applied_live = true;
+                }
+            }
             if self.frame.live.waker().visible_pending() {
                 need_rearm = true;
             }
@@ -661,7 +711,9 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             if still_live || need_rearm { sources |= AnimSource::LIVE; }
             self.motion.set_anim_sources(sources);
         }
-        if !plan.track_updates.is_empty() || applied_live {
+        let has_offset_tracks = !offset_plan.track_updates.is_empty();
+        let has_fill_tracks = !plan.fill_updates.is_empty();
+        if !plan.track_updates.is_empty() || has_offset_tracks || has_fill_tracks || applied_live {
             let _exited_empty = self.scene.frame().exited.is_empty();
             debug_assert!(_exited_empty, "loop_step must never retire exiting nodes");
             self.paint.record_moved(self.scene.paint_changed().iter().copied());
@@ -672,7 +724,29 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             debug_assert_eq!(actual.to_bits(), v.to_bits(), "sample_if_moving_at must match tick bit-for-bit");
             self.apply_single_opacity_slot(idx, actual, patched);
         }
-        if !plan.track_updates.is_empty() || plan.touched_live_lane {
+        for &(idx, fill) in &plan.fill_updates {
+            #[cfg(debug_assertions)]
+            {
+                let fs = &self.paint.keep.or_init().cycles.fill_slots[idx];
+                if let Some(actual) = self.scene.get(fs.node_id, crate::runtime::motion::props::P_FILL)
+                    && let Some(expected) = fs.plan_color(actual, self.paint.srgb_blend)
+                {
+                    debug_assert_eq!(expected.map(f32::to_bits), fill.map(f32::to_bits), "sample_if_moving_at must match tick bit-for-bit");
+                }
+            }
+            fill::apply_single(self, idx, fill, patched, true);
+        }
+        for step in offset_commits { self.apply_single_offset_slot(step, patched); }
+        for &step in &offset_plan.track_updates {
+            #[cfg(debug_assertions)]
+            {
+                let id = self.paint.keep.or_init().cycles.offsets[step.slot_idx].node_id;
+                let actual = self.scene.get(id, rune_motion::prop::OFFSET).map_or(step.next_off, |v| [v.x, v.y]);
+                debug_assert_eq!(actual.map(f32::to_bits), step.next_off.map(f32::to_bits), "sample_if_moving_at must match tick bit-for-bit");
+            }
+            self.apply_single_offset_slot(step, patched);
+        }
+        if !plan.track_updates.is_empty() || has_offset_tracks || has_fill_tracks || plan.touched_live_lane {
             let mut sources = self.motion.anim_sources();
             if self.scene.store().running() && self.scene.store().waiting_until().is_none() {
                 sources |= AnimSource::TRACKS;
@@ -715,8 +789,8 @@ impl PaintCycleFastCoreExt for RuntimeCore {
     fn has_live_opacity_slots(&self) -> bool;
     fn waiting_work_for_loop_step(&self, allow_live_slots: bool) -> Option<&'static str>;
     fn waiting_work_after_live(&self) -> Option<&'static str>;
-    fn plan_opacity_slots(&mut self, wall: f64, t: f64, want_live_tween: bool) -> Result<OpacityPlan, &'static str>;
+    fn plan_opacity_slots_into(&mut self, wall: f64, t: f64, want_live_tween: bool, plan: &mut OpacityPlan, offset_plan: &mut offset::OffsetPlan) -> Result<(), &'static str>;
     fn predict_opacity_plan(&self, plan: &OpacityPlan, predicted: &mut [Instance]);
-    fn apply_opacity_plan(&mut self, plan: &OpacityPlan, wall: f64, patched: &mut Vec<u32>);
+    fn apply_opacity_plan(&mut self, plan: &OpacityPlan, offset_plan: &offset::OffsetPlan, wall: f64, patched: &mut Vec<u32>);
     fn apply_single_opacity_slot(&mut self, idx: usize, v: f32, patched: &mut Vec<u32>);
 }

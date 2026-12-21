@@ -47,7 +47,7 @@ pub struct TextInput {
 impl TextInput {
     pub fn new(edit: &TextEdit) -> TextInput {
         TextInput {
-            spec: rune::el::InputSpec::acquire_snapshot(edit),
+            spec: rune::el::InputSpec::acquire_snapshot_certified(edit),
             secure: false,
             label: None,
             description: None,
@@ -119,6 +119,7 @@ impl TextInput {
 
     /// Internal prefix placed before [`Self::trailing`] directly inside the `"trailing"` row so
     /// caller-supplied trailing accessories keep stable key paths as the prefix appears or hides.
+    #[cfg(feature = "extra-widgets")]
     pub(crate) fn trailing_prefix(mut self, e: El) -> Self {
         self.trailing_prefix = Some(e);
         self
@@ -195,10 +196,14 @@ impl TextInput {
         [some_into] clear_button_label(label: impl Into<String>) => clear_label;
         [crate_edit] on_edit_lens(lens: rune::EditLens) => edit_lens;
         [crate_edit] on_change_handler(handler: rune::TxHandler) => change_handler;
+        #[cfg(feature = "extra-widgets")]
         [crate_edit] on_submit_handler(handler: rune::TxHandler) => submit_handler;
         [crate_edit] on_key_handler(handler: rune::KeyHandler) => key_handler;
+        #[cfg(feature = "extra-widgets")]
         [crate_edit] on_input_paste_handler(handler: rune::InputPasteHandler) => paste_handler;
+        #[cfg(feature = "extra-widgets")]
         [crate_edit] on_blur_handler(handler: rune::TxHandler) => blur_handler;
+        #[cfg(feature = "extra-widgets")]
         [crate_edit] on_focus_change_handler(handler: rune::BoolHandler) => focus_change_handler;
     }
 
@@ -206,6 +211,13 @@ impl TextInput {
     common_field_setters!("TextInput::new(&s.edit)");
     field_hook_forwarders!("TextInput::new(&s.edit)");
     rich_forwarders!();
+
+    /// Applies editable combobox popup ARIA attributes (`role="combobox"`, `aria-expanded`, and
+    /// `aria-controls`) directly onto the inner editable node.
+    pub(crate) fn combobox_popup(mut self, expanded: bool, controls_key: String) -> Self {
+        self.edits.visual(move |e| e.role("combobox").expanded(expanded).controls(controls_key));
+        self
+    }
 
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;

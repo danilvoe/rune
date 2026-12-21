@@ -3,13 +3,18 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
+use super::layout::SlotRef;
 use super::{TabOverflow, TabSlot};
 
 /// Fallback width (points) used before layout for unbuilt horizontal lazy tabs and for the
 /// incoming drop gap when a horizontal strip has no visible unpinned tabs.
 pub(super) const FALLBACK_CONTENT_WIDTH: f32 = 120.0;
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
+type FxHashSet<V> = HashSet<V, BuildHasherDefault<rune_motion::Fx>>;
 
 /// Maximum strip entries kept in the runtime-scoped natural-width cache.
 const KEPT: usize = 64;
@@ -34,11 +39,17 @@ struct StripNaturals {
     /// Per-runtime commit generation when this strip's entry was last opened or updated.
     last_commit: u64,
     /// Unshrunk, unclamped raw `tab::intrinsic_width` per tab id.
-    by_id: HashMap<String, f32>,
+    by_id: FxHashMap<String, f32>,
+}
+
+impl StripNaturals {
+    fn new(epoch: CacheEpoch, last_commit: u64) -> Self {
+        Self { epoch, last_commit, by_id: FxHashMap::default() }
+    }
 }
 
 #[derive(Default)]
-struct NaturalCache(HashMap<String, StripNaturals>);
+struct NaturalCache(FxHashMap<String, StripNaturals>);
 
 fn rest_natural_cache(cache: &mut NaturalCache, commit_gen: u64) {
     cache.0.retain(|_, entry| commit_gen > 0 && entry.last_commit == commit_gen);
@@ -87,19 +98,20 @@ impl StripNaturalCache {
         {
             let mut guard = cache.borrow_mut();
             let strips = &mut guard.0;
-            if !strips.contains_key(key) && strips.len() >= KEPT {
-                strips.clear();
-            }
-            let entry = strips
-                .entry(key.to_owned())
-                .or_insert_with(|| StripNaturals { epoch, last_commit: commit, by_id: HashMap::new() });
-            entry.last_commit = commit;
-            if entry.epoch != epoch {
-                entry.epoch = epoch;
-                entry.by_id.clear();
-            } else if entry.by_id.len() > slots.len().saturating_mul(2).max(256) {
-                let live: HashSet<&str> = slots.iter().map(|s| s.id.as_ref()).collect();
-                entry.by_id.retain(|id, _| live.contains(id.as_str()));
+            if let Some(entry) = strips.get_mut(key) {
+                entry.last_commit = commit;
+                if entry.epoch != epoch {
+                    entry.epoch = epoch;
+                    entry.by_id.clear();
+                } else if entry.by_id.len() > slots.len().saturating_mul(2).max(256) {
+                    let live: FxHashSet<&str> = slots.iter().map(|s| s.id.as_ref()).collect();
+                    entry.by_id.retain(|id, _| live.contains(id.as_str()));
+                }
+            } else {
+                if strips.len() >= KEPT {
+                    strips.clear();
+                }
+                strips.insert(key.to_owned(), StripNaturals::new(epoch, commit));
             }
         }
         Self { cache, key: key.to_owned(), epoch }
@@ -120,18 +132,25 @@ impl StripNaturalCache {
         if !raw.is_finite() {
             return;
         }
+        let clamped = raw.max(0.0);
         let commit = rune::runtime_commit_generation();
         let mut guard = self.cache.borrow_mut();
-        let entry = guard
-            .0
-            .entry(self.key.clone())
-            .or_insert_with(|| StripNaturals { epoch: self.epoch, last_commit: commit, by_id: HashMap::new() });
-        entry.last_commit = commit;
-        if entry.epoch != self.epoch {
-            entry.epoch = self.epoch;
-            entry.by_id.clear();
+        if let Some(entry) = guard.0.get_mut(&self.key) {
+            entry.last_commit = commit;
+            if entry.epoch != self.epoch {
+                entry.epoch = self.epoch;
+                entry.by_id.clear();
+            }
+            if let Some(slot) = entry.by_id.get_mut(id) {
+                *slot = clamped;
+            } else {
+                entry.by_id.insert(id.to_owned(), clamped);
+            }
+        } else {
+            let mut entry = StripNaturals::new(self.epoch, commit);
+            entry.by_id.insert(id.to_owned(), clamped);
+            guard.0.insert(self.key.clone(), entry);
         }
-        entry.by_id.insert(id.to_owned(), raw.max(0.0));
     }
 }
 
@@ -199,9 +218,9 @@ pub(super) fn clamp_tab_width(raw: f32, min_w: f32, max_w: f32) -> f32 {
 
 /// Mean width of visible unpinned tabs clamped to `(min_w, max_w)`, falling back to
 /// `FALLBACK_CONTENT_WIDTH` when none are visible.
-pub(super) fn mean_unpinned_width(ws: &[f32], slots: &[TabSlot<'_>], hidden: &[bool], min_w: f32, max_w: f32) -> f32 {
+pub(super) fn mean_unpinned_width(ws: &[f32], slots: SlotRef<'_, '_>, hidden: &[bool], min_w: f32, max_w: f32) -> f32 {
     let (sum, n) = ws.iter().enumerate().fold((0.0f32, 0usize), |(s, n), (i, &w)| {
-        if !slots[i].pinned && !hidden[i] && w.is_finite() { (s + w, n + 1) } else { (s, n) }
+        if !slots.pinned(i) && !hidden[i] && w.is_finite() { (s + w, n + 1) } else { (s, n) }
     });
     clamp_tab_width(if n > 0 { sum / n as f32 } else { FALLBACK_CONTENT_WIDTH }, min_w, max_w)
 }
@@ -235,3 +254,7 @@ pub(super) fn apply_shrink_ratio(nat: f32, min_w: f32, ratio: f32) -> f32 {
     let r = if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 1.0 };
     if nat <= floor { nat } else { floor + (nat - floor) * r }
 }
+
+#[cfg(test)]
+#[path = "widths_tests.rs"]
+mod tests;

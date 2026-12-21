@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 use std::ops::Range;
 
 use rune_paint::backdrop_math::{BackdropFilterDraw, EffectBackdropDraw};
@@ -60,6 +60,7 @@ pub const DEFAULT_FX_MAKE_HOOKS: FxMakeHooks = FxMakeHooks {
         target_os = "android",
         target_os = "linux",
         target_os = "macos",
+        target_os = "windows",
         all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")),
     ))]
     fx_shader_sources: || &[],
@@ -141,7 +142,7 @@ pub const DEFAULT_RENDERER_FX_HOOKS: RendererFxHooks = RendererFxHooks {
         crate::host::calibrate_cpu_clock();
     },
     isolates: |_, _| false,
-    add_layer_format: |_, _, _| {},
+    add_layer_format,
     blur_passes: |_| 0,
     layer_parent_key: |_, _| None,
     layer_blend: |_, _| Blend::SourceOver,
@@ -171,7 +172,7 @@ pub const DEFAULT_RENDERER_FX_HOOKS: RendererFxHooks = RendererFxHooks {
     draw_layer_range,
     validate_layer_range,
     draw_culled_layer_runs,
-    drop_layer_pipelines: |_, _| {},
+    drop_layer_pipelines: |r, _| r.layers.core_composites.clear(),
     drop_layer_blur: |_| {},
     prepare_frame_layers,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -269,9 +270,9 @@ fn set_backdrop_filters(r: &mut Renderer, filters: &[BackdropFilterDraw]) {
         .pending_backdrop_filters
         .is_sorted_by_key(|f| f.instance)
     {
-        r.layers
-            .pending_backdrop_filters
-            .sort_unstable_by_key(|f| f.instance);
+        rune_core::sort::small_sort_unstable_by(&mut r.layers.pending_backdrop_filters, |a, b| {
+            a.instance < b.instance
+        });
     }
 }
 
@@ -282,10 +283,9 @@ fn set_effect_backdrops(r: &mut Renderer, draws: &[EffectBackdropDraw]) {
     r.layers.effect_backdrops.pending.clear();
     r.layers.effect_backdrops.pending.extend_from_slice(draws);
     if !r.layers.effect_backdrops.pending.is_sorted_by_key(|d| d.at) {
-        r.layers
-            .effect_backdrops
-            .pending
-            .sort_unstable_by_key(|d| d.at);
+        rune_core::sort::small_sort_unstable_by(&mut r.layers.effect_backdrops.pending, |a, b| {
+            a.at < b.at
+        });
     }
 }
 
@@ -331,17 +331,39 @@ fn bench_trigger_effect_warm(r: &mut Renderer, device: &rune_gpu::Device) {
     warm_effects(r, device);
 }
 
+fn add_layer_format(r: &mut Renderer, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
+    if r.layers.core_composites.iter().any(|(f, _)| *f == format) {
+        return;
+    }
+    if let Some(pipe) = r.warp_pinned_layer_composite(
+        device,
+        format,
+        "layer composite",
+        crate::blend_state(Blend::SourceOver),
+    ) {
+        r.layers.core_composites.push((format, pipe));
+    }
+}
+
 fn layer_composite_pipeline(
     r: &Renderer,
     format: rune_gpu::TextureFormat,
 ) -> &rune_gpu::RenderPipeline {
-    if format == r.format
+    #[cfg(feature = "frame-profile")]
+    let allowed = crate::pinned_forced() != Some(false);
+    #[cfg(not(feature = "frame-profile"))]
+    let allowed = true;
+    if allowed
+        && format == r.format
         && let Some(p) = r
             .pinned
             .as_deref()
             .and_then(|p| p.get(variant::PINNED_SLOT_LAYER))
             .and_then(Option::as_ref)
     {
+        return p;
+    }
+    if let Some((_, p)) = r.layers.core_composites.iter().find(|(f, _)| *f == format) {
         return p;
     }
     r.extra
@@ -462,6 +484,7 @@ fn cache_budget(r: &Renderer) -> u64 {
 
 fn invalidate_layer_format(r: &mut Renderer, old_layer_fmt: rune_gpu::TextureFormat) {
     r.disarm_pose();
+    r.layers.core_composites.clear();
     r.layers.element_shaders = None;
     r.element_shader_worker.cancel_pending();
     if !r.layers.is_explicit_format(old_layer_fmt) {
@@ -584,7 +607,7 @@ fn drop_shader_modules(r: &mut Renderer) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn release_pipeline_cache(r: &mut Renderer) {
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
     if let Some(cache) = r.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
         cache.release_disk_cache();
     }
@@ -596,19 +619,10 @@ fn release_pipeline_cache(r: &mut Renderer) {
 }
 
 fn give_back(r: &mut Renderer, all: bool, _: &mut HashMap<u64, u64>, images: &ImageAtlas) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
     let released_damage = if all {
         r.release_damage_retained()
     } else {
         r.trim_damage_idle()
-    };
-    #[cfg(target_arch = "wasm32")]
-    let released_damage = if all {
-        let had = r.retained_damage_residency().is_some();
-        r.release_damage_copy();
-        had
-    } else {
-        false
     };
     r.release_gpu_timer();
     if all {
@@ -620,7 +634,7 @@ fn give_back(r: &mut Renderer, all: bool, _: &mut HashMap<u64, u64>, images: &Im
             #[cfg(not(target_arch = "wasm32"))]
             let _ = crate::upload::worker::evict_stale_for_device(
                 r.device_key.as_u64(),
-                &std::collections::HashSet::new(),
+                &Default::default(),
                 rune_core::time::now(),
                 crate::upload::worker::REST_EVICT_STALE_AGE,
             );

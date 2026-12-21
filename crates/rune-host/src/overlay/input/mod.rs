@@ -207,6 +207,7 @@ impl OverlayCore {
     /// pending content size not already consumed in the same frame by `take_live_fit_resize`.
     /// A hidden overlay records it for its next show; a shown one queues it.
     #[doc(hidden)] pub fn take_window_requests(&mut self, rt: &mut RuntimeCore) {
+        crate::platform::reopen::dispatch_app_hide(rt, false);
         self.apply_prewarm_shaders(rt);
         let Some(raw) = drop_window_requests(rt) else {
             return;
@@ -512,11 +513,6 @@ impl OverlayCore {
             if self.at.size != old_size {
                 self.resized(app, event_loop);
             } else {
-                #[cfg(all(
-                    unix,
-                    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-                ))]
-                let mut commit_layer = false;
                 match self.surface.live_mut().map(|l| &mut l.backing) {
                     Some(Backing::Window(w)) => {
                         let w = w.clone();
@@ -529,10 +525,7 @@ impl OverlayCore {
                         unix,
                         not(any(target_os = "macos", target_os = "ios", target_os = "android"))
                     ))]
-                    Some(Backing::Layer(layer)) => {
-                        layer.place(self.at);
-                        commit_layer = true;
-                    }
+                    Some(Backing::Layer(layer)) => layer.place(self.at),
                     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                     Some(Backing::Xwayland(_)) => self.place_xwayland(app, Some(event_loop)),
                     None => {
@@ -545,13 +538,6 @@ impl OverlayCore {
                             self.rescale_cpu(app, crate::window::backing_scale(&w));
                         }
                     }
-                }
-                #[cfg(all(
-                    unix,
-                    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-                ))]
-                if commit_layer {
-                    self.commit_live_layer();
                 }
             }
         }

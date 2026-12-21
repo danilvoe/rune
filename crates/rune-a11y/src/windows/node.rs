@@ -28,14 +28,25 @@ use super::com::*;
 use super::context::Context;
 use super::patterns;
 use super::util::{
-    StrWrapper, StringBuffer, element_not_available, element_not_enabled, invalid_operation,
-    not_implemented, safe_array_from_i32_slice, toolkit_description, window_title,
+    StrWrapper, StringBuffer, Variant, element_not_available, element_not_enabled, invalid_operation,
+    chrome_document_framework_enabled, framework_id_for, not_implemented,
+    safe_array_from_i32_slice, toolkit_description, window_title,
 };
 use super::wrapper::NodeWrapper;
 
-const RUNTIME_ID_SIZE: usize = 4;
+struct Once<F, T>(Option<F>, Option<T>);
+trait TreeContextCb { fn call(&mut self, tree: &A11yTree, context: &Arc<Context>) -> ComResult<()>; }
+impl<F: FnOnce(&A11yTree, &Arc<Context>) -> ComResult<T>, T> TreeContextCb for Once<F, T> {
+    fn call(&mut self, tree: &A11yTree, context: &Arc<Context>) -> ComResult<()> { self.1 = Some(self.0.take().unwrap()(tree, context)?); Ok(()) }
+}
+trait ActionCb { fn call(&mut self, node: NodeRef<'_>, target_node: NodeId, target_tree: TreeId) -> ComResult<Option<ActionRequest>>; }
+impl<F: for<'a> FnOnce(NodeRef<'a>, NodeId, TreeId) -> ComResult<Option<ActionRequest>>> ActionCb for Option<F> {
+    fn call(&mut self, node: NodeRef<'_>, target_node: NodeId, target_tree: TreeId) -> ComResult<Option<ActionRequest>> { self.take().unwrap()(node, target_node, target_tree) }
+}
 
-fn runtime_id_from_node_id(tree_id: TreeId, id: NodeId) -> [i32; RUNTIME_ID_SIZE] {
+pub(crate) const RUNTIME_ID_SIZE: usize = 4;
+
+pub(crate) fn runtime_id_from_node_id(tree_id: TreeId, id: NodeId) -> [i32; RUNTIME_ID_SIZE] {
     [
         UiaAppendRuntimeId as i32,
         tree_id.0.cast_signed(),
@@ -270,14 +281,17 @@ impl PlatformNode {
         Context::upgrade(&self.context)
     }
 
+    #[inline]
     pub(crate) fn with_tree_and_context<F, T>(&self, f: F) -> ComResult<T>
     where
         F: FnOnce(&A11yTree, &Arc<Context>) -> ComResult<T>,
-    {
+    { let mut state = Once(Some(f), None); self.with_tree_and_context_dyn(&mut state)?; Ok(state.1.unwrap()) }
+    #[inline(never)]
+    fn with_tree_and_context_dyn(&self, cb: &mut dyn TreeContextCb) -> ComResult<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let context = self.upgrade_context()?;
             let tree = context.read_tree();
-            f(&tree, &context)
+            cb.call(&tree, &context)
         }))
         .unwrap_or_else(|_| Err(element_not_available()))
     }
@@ -301,55 +315,49 @@ impl PlatformNode {
         Ok((node, local_id, tree_id))
     }
 
+    #[inline]
     pub(crate) fn resolve_with_context<F, T>(&self, f: F) -> ComResult<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>, &Arc<Context>) -> ComResult<T>,
-    {
-        self.with_tree_and_context(|tree, context| f(self.node(tree)?, context))
-    }
+    { self.with_tree_and_context(|tree, context| f(self.node(tree)?, context)) }
 
+    #[inline]
     pub(crate) fn resolve_with_tree_and_context<F, T>(&self, f: F) -> ComResult<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>, &A11yTree, &Arc<Context>) -> ComResult<T>,
-    {
-        self.with_tree_and_context(|tree, context| f(self.node(tree)?, tree, context))
-    }
+    { self.with_tree_and_context(|tree, context| f(self.node(tree)?, tree, context)) }
 
+    #[inline]
     pub(crate) fn resolve<F, T>(&self, f: F) -> ComResult<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>) -> ComResult<T>,
-    {
-        self.resolve_with_context(|node, _| f(node))
-    }
+    { self.resolve_with_context(|node, _| f(node)) }
 
+    #[inline]
     pub(crate) fn do_complex_action<F>(&self, f: F) -> ComResult<()>
     where
         for<'a> F: FnOnce(NodeRef<'a>, NodeId, TreeId) -> ComResult<Option<ActionRequest>>,
-    {
+    { self.do_complex_action_dyn(&mut Some(f)) }
+    #[inline(never)]
+    fn do_complex_action_dyn(&self, cb: &mut dyn ActionCb) -> ComResult<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let context = self.upgrade_context()?;
-            if context.is_placeholder.load(Ordering::SeqCst) {
-                return Err(element_not_enabled());
-            }
+            if context.is_placeholder.load(Ordering::SeqCst) { return Err(element_not_enabled()); }
             let tree = context.read_tree();
             let (node, target_node, target_tree) = self.node_with_location(&tree)?;
-            if let Some(request) = f(node, target_node, target_tree)? {
-                drop(tree);
-                context.do_action(request);
-            }
+            if let Some(request) = cb.call(node, target_node, target_tree)? { context.submit_action(tree, request); }
             Ok(())
         }))
         .unwrap_or_else(|_| Err(element_not_available()))
     }
 
+    #[inline]
     pub(crate) fn do_action<F>(&self, f: F) -> ComResult<()>
     where
         F: FnOnce() -> (Action, Option<ActionData>),
     {
         self.do_complex_action(|node, target_node, target_tree| {
-            if node.is_disabled() {
-                return Err(element_not_enabled());
-            }
+            if node.is_disabled() { return Err(element_not_enabled()); }
             let (action, data) = f();
             Ok(Some(ActionRequest { action, target_tree, target_node, data }))
         })
@@ -490,8 +498,14 @@ unsafe extern "system" fn simple_provider_options(
     this: *mut c_void,
     ret_val: *mut ProviderOptions,
 ) -> HResult {
-    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
-    unsafe { com_out_ptr(this, ret_val, 0, || Ok(ProviderOptions_ServerSideProvider)) }
+    // SAFETY: `com_out_ptr` validates `this` (live slot 0) and `ret_val` before calling the closure;
+    // both `PlatformNodeCom` and `PlatformRangeCom` implement `AgileComServer` (FTM) over sync state.
+    unsafe {
+        com_out_ptr(this, ret_val, 0, || {
+            (*base_from_slot::<PlatformNodeCom, 0>(this)).inner.upgrade_context().ok();
+            Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
+        })
+    }
 }
 
 unsafe extern "system" fn simple_get_pattern_provider(
@@ -522,7 +536,7 @@ unsafe extern "system" fn simple_get_property_value(
     let body = || {
         // SAFETY: `this` is non-null slot 0 of a live `PlatformNodeCom`.
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 0>(this)).inner };
-        node.resolve_with_tree_and_context(|node, tree, context| {
+        let (variant, title_hwnd) = node.resolve_with_tree_and_context(|node, tree, context| {
             if !node.is_root() {
                 context.mark_tree_traversed();
             }
@@ -532,9 +546,7 @@ unsafe extern "system" fn simple_get_property_value(
             if result.is_empty() {
                 if node.is_root() {
                     match property_id {
-                        UIA_NamePropertyId => {
-                            result = window_title(context.hwnd, &mut buffer).into();
-                        }
+                        UIA_NamePropertyId => return Ok((result, Some(context.hwnd))),
                         UIA_NativeWindowHandlePropertyId => {
                             result = (context.hwnd.0.addr() as i32).into();
                         }
@@ -544,10 +556,20 @@ unsafe extern "system" fn simple_get_property_value(
                 match property_id {
                     UIA_FrameworkIdPropertyId => {
                         let toolkit = tree.tree_info().toolkit_name.unwrap_or("");
-                        result = StrWrapper::new(toolkit, &mut buffer).into();
+                        let fw =
+                            framework_id_for(&node, toolkit, chrome_document_framework_enabled());
+                        result = StrWrapper::new(fw, &mut buffer).into();
                     }
                     UIA_ProviderDescriptionPropertyId => {
                         result = toolkit_description(tree, &mut buffer).into();
+                    }
+                    UIA_LabeledByPropertyId => {
+                        if let Some(target_id) = super::wrapper::labeled_by_id(&node) {
+                            result = context
+                                .get_or_create_platform_node(target_id)?
+                                .into_unknown()
+                                .into();
+                        }
                     }
                     UIA_ControllerForPropertyId => {
                         let mut controlled = Vec::new();
@@ -564,8 +586,14 @@ unsafe extern "system" fn simple_get_property_value(
                     _ => (),
                 }
             }
-            Ok(result.into_raw())
-        })
+            Ok((result, None))
+        })?;
+        // Tree read lock is dropped before `window_title` invokes `DefWindowProcW`.
+        if let Some(hwnd) = title_hwnd {
+            let mut buffer = StringBuffer::acquire();
+            return Ok(Variant::from(window_title(hwnd, &mut buffer)).into_raw());
+        }
+        Ok(variant.into_raw())
     };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, ret_val, VARIANT::default(), body) }
@@ -578,15 +606,15 @@ unsafe extern "system" fn simple_host_raw_element_provider(
     let body = || {
         // SAFETY: `this` is non-null slot 0 of a live `PlatformNodeCom`.
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 0>(this)).inner };
-        node.with_tree_and_context(|tree, context| {
-            if !node.is_root(tree) {
-                return Ok(ptr::null_mut());
-            }
-            let mut out = ptr::null_mut();
-            // SAFETY: returns UIA's default HWND host provider for this live window.
-            HResult(unsafe { UiaHostProviderFromHwnd(context.hwnd.0, &mut out) }).ok()?;
-            Ok(out)
-        })
+        let Some(hwnd) =
+            node.with_tree_and_context(|tree, context| Ok(node.is_root(tree).then_some(context.hwnd.0)))?
+        else {
+            return Ok(ptr::null_mut());
+        };
+        let mut out = ptr::null_mut();
+        // SAFETY: returns UIA's default HWND host provider outside the `SharedA11yTree` read lock.
+        HResult(unsafe { UiaHostProviderFromHwnd(hwnd, &mut out) }).ok()?;
+        Ok(out)
     };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
@@ -678,8 +706,13 @@ unsafe extern "system" fn fragment_get_embedded_fragment_roots(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
-    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
-    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut())) }
+    // SAFETY: `com_out_ptr` validates `this` (live slot 1) and `ret_val` before calling the closure.
+    unsafe {
+        com_out_ptr(this, ret_val, ptr::null_mut(), || {
+            (*base_from_slot::<PlatformNodeCom, 1>(this)).inner.upgrade_context().ok();
+            Ok(ptr::null_mut())
+        })
+    }
 }
 
 unsafe extern "system" fn fragment_set_focus(this: *mut c_void) -> HResult {

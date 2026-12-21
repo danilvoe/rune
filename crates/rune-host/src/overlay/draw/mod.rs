@@ -76,6 +76,7 @@ impl OverlayCore {
         self.poll_pending_layer(app);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
+            self.sync_layer_drop_interest(app.rt());
             let closed = match self.surface.live_mut().map(|l| &mut l.backing) {
                 Some(Backing::Layer(layer)) => layer.drain().map(|kind| (kind, layer.close_reason().map(str::to_owned))),
                 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
@@ -240,7 +241,14 @@ impl OverlayCore {
                 return;
             }
             Input::FileDrop(step) => {
-                if self.files.dispatch_steps(app.rt_mut(), vec![step], |_| None, |_| None) {
+                let moved = matches!(
+                    step,
+                    crate::window::FileStep::EnterWith { .. }
+                        | crate::window::FileStep::MoveWith { .. }
+                );
+                if self.files.dispatch_steps(app.rt_mut(), vec![step], |_| None, |_| None)
+                    || (moved && self.has_pending_promised_drop_feedback())
+                {
                     self.dirty = true;
                     self.release_frame_hold();
                 }
@@ -283,6 +291,47 @@ impl OverlayCore {
                     layer.set_secure_focus(secure);
                 }
             }
+        }
+    }
+
+    /// Snapshot key gating `RuntimeCore::drop_target_kinds()` scans for a Wayland layer surface.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn layer_drop_sync_key(
+        rt: &RuntimeCore,
+    ) -> crate::platform::wayland::drop::binding::SyncKey {
+        crate::platform::wayland::drop::binding::SyncKey {
+            commit: rt.commit_generation(),
+            modal: rt.active_modal(),
+            active_drag: false,
+            text_drag_and_drop: rt.text_drag_and_drop(),
+        }
+    }
+
+    /// Computes incoming `DropInterest` for a Wayland layer surface from `rt`'s live view tree.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn layer_drop_interest(
+        rt: &RuntimeCore,
+    ) -> crate::platform::wayland::drop::types::DropInterest {
+        let (files, text) = rt.drop_target_kinds();
+        crate::platform::wayland::drop::types::DropInterest { files, text }
+    }
+
+    /// Syncs the overlay's computed `DropInterest` to its live or pending Wayland layer surface
+    /// whenever `SyncKey` changes (zero tree scans on steady frames).
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn sync_layer_drop_interest(&mut self, rt: &RuntimeCore) {
+        if self.active_layer().is_none() {
+            self.layer_drop_sync = None;
+            return;
+        }
+        let key = Self::layer_drop_sync_key(rt);
+        if self.layer_drop_sync == Some(key) {
+            return;
+        }
+        let interest = Self::layer_drop_interest(rt);
+        if let Some(layer) = self.active_layer_mut() {
+            layer.set_drop_interest(interest);
+            self.layer_drop_sync = Some(key);
         }
     }
 
@@ -352,6 +401,9 @@ impl OverlayCore {
                 self.clipboard.flush_core(app.rt_mut());
             }
             crate::haptics::flush_live(app.rt_mut(), false);
+            if !prewarm {
+                self.frame_reports.skipped(crate::FrameSkip::Surface);
+            }
             self.surface_refused(app, "its GPU surface refused a new configuration".into());
             return;
         }
@@ -359,6 +411,13 @@ impl OverlayCore {
             #[cfg(target_os = "macos")]
             if missed == crate::window::Missed::Occluded { self.set_occluded(app, true); }
             self.missed(app, missed, paced, built);
+            self.frame_reports.skipped(crate::frame::encoded::skip_from_missed(missed));
+            if missed == crate::window::Missed::Timeout
+                && self.awaiting_layer_frame()
+                && self.staged_layer_deadline.is_none()
+            {
+                self.commit_staged_live_layer_geometry_only();
+            }
             if self.after_committed.has_waiting_commit()
                 && (missed == crate::window::Missed::Occluded
                     || (self.awaiting_layer_frame() && missed == crate::window::Missed::Timeout))
@@ -372,7 +431,7 @@ impl OverlayCore {
     fn unchanged_frame(&mut self, app: &mut dyn OverlayApp) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
-            self.unchanged_frame_with_commit(app, false, Self::commit_live_layer)
+            self.unchanged_frame_with_commit(app, false, Self::commit_live_layer_geometry_only)
         }
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         {
@@ -400,19 +459,19 @@ impl OverlayCore {
         self.sync_drop_feedback(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         crate::haptics::flush_live(app.rt_mut(), true);
-        let ime_queued = self.sync_ime(app);
+        let follow_up = self.sync_ime(app) || app.rt().files_held();
         // Hit regions paint nothing, so a frame can change only them (a full-screen drawing
         // surface turning on); no presentation follows to commit them.
         let regions_changed = self.publish_regions(app.rt()) || force_regions_changed;
-        if regions_changed {
+        if regions_changed || (!follow_up && self.has_staged_live_layer_geometry()) {
             commit_layer(self);
         }
         self.meter.redraw(true);
-        self.dirty = ime_queued;
-        self.idle = !ime_queued;
-        self.runtime_idle = !ime_queued;
-        self.meter.set_pacing(self.pacing_state(ime_queued));
-        ime_queued
+        self.dirty = follow_up;
+        self.idle = !follow_up;
+        self.runtime_idle = !follow_up;
+        self.meter.set_pacing(self.pacing_state(follow_up));
+        follow_up
     }
 
     /// Host conditions governing whether this overlay frame may take `RuntimeCore::loop_step`

@@ -4,17 +4,26 @@
 #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
 use std::mem::size_of;
 
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+use rune_core::fx::{FxHashMap, FxHashSet};
+
 use super::*;
 
 #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
 const UNRESOLVED_SLOT: u32 = u32::MAX;
 
 #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+const CONSUMED_SLOT: u32 = u32::MAX;
+
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
 #[derive(Clone, Copy)]
 struct RewindTargetSlot {
     node_idx: u32,
-    #[doc(hidden)] pub key: crate::rewind::StableKey,
     tape_slot: u32,
+    path_fx_hash: u32,
+    path_len: u32,
+    node_id: NodeId,
+    #[doc(hidden)] pub key: crate::rewind::StableKey,
     last_drawn_bits: [u32; 4],
     last_opacity_bits: u32,
     #[doc(hidden)] pub was_seen: bool,
@@ -34,8 +43,10 @@ struct RewindTargetSlot {
     synced_delta_epoch: u64,
     has_duplicate_keys: bool,
     slots: Vec<RewindTargetSlot>,
+    prev_slots: Vec<RewindTargetSlot>,
+    prev_index: FxHashMap<NodeId, u32>,
     pending_deltas: Vec<(u32, crate::rewind::Q)>,
-    seen_keys: HashSet<crate::rewind::StableKey>,
+    seen_keys: FxHashSet<crate::rewind::StableKey>,
     #[cfg(any(test, feature = "test-helpers"))]
     hits: u64,
     #[cfg(any(test, feature = "test-helpers"))]
@@ -44,6 +55,10 @@ struct RewindTargetSlot {
     unchanged_fast_frames: u64,
     #[cfg(any(test, feature = "test-helpers"))]
     delta_fast_frames: u64,
+    #[cfg(any(test, feature = "test-helpers"))]
+    carried_slots: u64,
+    #[cfg(any(test, feature = "test-helpers"))]
+    lookup_slots: u64,
 }
 
 #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
@@ -54,12 +69,17 @@ impl RewindTargetCache {
         self.baseline_synced = false;
         self.has_duplicate_keys = false;
         self.slots.clear();
+        self.prev_slots.clear();
+        self.prev_index.clear();
         self.pending_deltas.clear();
+        self.seen_keys.clear();
     }
 
     #[doc(hidden)] pub fn rest(&mut self) {
         self.invalidate();
         crate::runtime::rest::shrink_clear(&mut self.slots, 32);
+        crate::runtime::rest::shrink_clear(&mut self.prev_slots, 32);
+        crate::runtime::rest::shrink_map(&mut self.prev_index, 32);
         crate::runtime::rest::shrink_clear(&mut self.pending_deltas, 32);
         crate::runtime::rest::shrink_set(&mut self.seen_keys, 32);
     }
@@ -67,7 +87,13 @@ impl RewindTargetCache {
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
         self.slots
             .capacity()
+            .saturating_add(self.prev_slots.capacity())
             .saturating_mul(size_of::<RewindTargetSlot>())
+            .saturating_add(
+                self.prev_index
+                    .capacity()
+                    .saturating_mul(size_of::<(NodeId, u32)>() + 1),
+            )
             .saturating_add(
                 self.pending_deltas
                     .capacity()
@@ -78,6 +104,52 @@ impl RewindTargetCache {
                     .capacity()
                     .saturating_mul(size_of::<crate::rewind::StableKey>() + 1),
             )
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub fn is_baseline_synced(&self) -> bool {
+        self.baseline_synced
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub fn slot_for_node(
+        &self,
+        id: NodeId,
+    ) -> Option<(u32, crate::rewind::StableKey, u32, [u32; 4], u32, bool)> {
+        self.slots.iter().find(|s| s.node_id == id).map(|s| {
+            (s.node_idx, s.key, s.tape_slot, s.last_drawn_bits, s.last_opacity_bits, s.was_seen)
+        })
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn rebuild_for_test(
+        &mut self,
+        tape_id: u64,
+        nodes: &[Node],
+        nodes_gen: u64,
+        compaction_epoch: u64,
+        tape_serial: u32,
+        tape_delta_epoch: u64,
+        tape_synced: bool,
+        has_secure_nodes: bool,
+        targets: &[usize],
+        lookup_slot: impl Fn(crate::rewind::StableKey) -> Option<u32>,
+    ) -> bool {
+        self.rebuild(
+            tape_id,
+            nodes,
+            nodes_gen,
+            compaction_epoch,
+            tape_serial,
+            tape_delta_epoch,
+            tape_synced,
+            has_secure_nodes,
+            targets,
+            &lookup_slot,
+        );
+        self.baseline_synced
     }
 
     #[inline]
@@ -97,36 +169,154 @@ impl RewindTargetCache {
             && self.compaction_epoch == compaction_epoch
     }
 
+    /// Rebuilds the sparse target cache for `targets`, carrying surviving slots in O(|targets|)
+    /// by `(NodeId, path_fx_hash, path_len)` when `tape_id` and `compaction_epoch` match (with no
+    /// secure nodes or prior duplicate keys) without cloning `NodePath` or recomputing
+    /// `StableKey::for_path` / `Tape::lookup_slot`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn rebuild(
         &mut self,
         tape_id: u64,
         nodes: &[Node],
         nodes_gen: u64,
         compaction_epoch: u64,
+        tape_serial: u32,
+        tape_delta_epoch: u64,
+        tape_synced: bool,
+        has_secure_nodes: bool,
         targets: &[usize],
-        lookup_slot: impl Fn(crate::rewind::StableKey) -> Option<u32>,
+        lookup_slot: &dyn Fn(crate::rewind::StableKey) -> Option<u32>,
     ) {
-        self.slots.clear();
-        self.slots
-            .reserve(targets.len().saturating_sub(self.slots.len()));
+        let can_carry = self.valid
+            && self.tape_id == tape_id
+            && self.compaction_epoch == compaction_epoch
+            && !has_secure_nodes
+            && !self.has_duplicate_keys;
+        let mut can_keep_baseline = can_carry
+            && self.baseline_synced
+            && tape_synced
+            && self.synced_serial == tape_serial
+            && self.synced_delta_epoch == tape_delta_epoch;
+
+        self.prev_slots.clear();
+        self.prev_index.clear();
+        if can_carry {
+            std::mem::swap(&mut self.prev_slots, &mut self.slots);
+        } else {
+            self.slots.clear();
+        }
+        self.slots.reserve(targets.len());
         self.seen_keys.clear();
+
+        let prev_len = self.prev_slots.len();
+        let mut cursor = 0usize;
+        let mut index_built = false;
+        let mut matched_count = 0usize;
+        let mut seen_active = !can_carry;
         let mut has_dup = false;
+
         for &i in targets {
             let n = &nodes[i];
-            let key = crate::rewind::StableKey::for_path(n.path.as_str(), n.id.0);
-            if !has_dup && !self.seen_keys.insert(key) {
-                has_dup = true;
+            let node_id = n.id;
+            let path_fx_hash = n.path.fx_hash();
+            let path_len = n.path.as_str().len() as u32;
+
+            let matched = if can_carry && node_id != NodeId(0) {
+                while cursor < prev_len && self.prev_slots[cursor].node_idx == CONSUMED_SLOT {
+                    cursor += 1;
+                }
+                let hit = cursor < prev_len && {
+                    let c = &self.prev_slots[cursor];
+                    c.node_id == node_id
+                        && c.path_fx_hash == path_fx_hash
+                        && c.path_len == path_len
+                };
+                if hit {
+                    let pi = cursor;
+                    cursor += 1;
+                    Some(pi)
+                } else {
+                    if !index_built && cursor < prev_len {
+                        index_built = true;
+                        self.prev_index.reserve(prev_len - cursor);
+                        for (pi, ps) in self.prev_slots.iter().enumerate().skip(cursor) {
+                            if ps.node_idx != CONSUMED_SLOT && ps.node_id != NodeId(0) {
+                                self.prev_index.insert(ps.node_id, pi as u32);
+                            }
+                        }
+                    }
+                    self.prev_index.get(&node_id).copied().and_then(|pi_u32| {
+                        let pi = pi_u32 as usize;
+                        let ps = &self.prev_slots[pi];
+                        (ps.node_idx != CONSUMED_SLOT
+                            && ps.node_id == node_id
+                            && ps.path_fx_hash == path_fx_hash
+                            && ps.path_len == path_len)
+                            .then_some(pi)
+                    })
+                }
+            } else {
+                None
+            };
+
+            if let Some(pi) = matched {
+                let mut slot = self.prev_slots[pi];
+                self.prev_slots[pi].node_idx = CONSUMED_SLOT;
+                slot.node_idx = i as u32;
+                matched_count += 1;
+                if seen_active && !has_dup && !self.seen_keys.insert(slot.key) {
+                    has_dup = true;
+                }
+                self.slots.push(slot);
+                #[cfg(any(test, feature = "test-helpers"))]
+                {
+                    self.carried_slots += 1;
+                }
+            } else {
+                let key = crate::rewind::StableKey::for_path(n.path.as_str(), node_id.0);
+                if !seen_active {
+                    seen_active = true;
+                    self.seen_keys.reserve(targets.len());
+                    for s in &self.slots {
+                        self.seen_keys.insert(s.key);
+                    }
+                }
+                if !has_dup && !self.seen_keys.insert(key) {
+                    has_dup = true;
+                }
+                let tape_slot = lookup_slot(key).unwrap_or(UNRESOLVED_SLOT);
+                self.slots.push(RewindTargetSlot {
+                    node_idx: i as u32,
+                    tape_slot,
+                    path_fx_hash,
+                    path_len,
+                    node_id,
+                    key,
+                    last_drawn_bits: [0; 4],
+                    last_opacity_bits: 0,
+                    was_seen: false,
+                });
+                #[cfg(any(test, feature = "test-helpers"))]
+                {
+                    self.lookup_slots += 1;
+                }
             }
-            let tape_slot = lookup_slot(key).unwrap_or(UNRESOLVED_SLOT);
-            self.slots.push(RewindTargetSlot {
-                node_idx: i as u32,
-                key,
-                tape_slot,
-                last_drawn_bits: [0; 4],
-                last_opacity_bits: 0,
-                was_seen: false,
-            });
         }
+
+        if can_keep_baseline
+            && (has_dup
+                || (matched_count < prev_len
+                    && self
+                        .prev_slots
+                        .iter()
+                        .any(|s| s.node_idx != CONSUMED_SLOT && s.was_seen)))
+        {
+            can_keep_baseline = false;
+        }
+
+        self.prev_slots.clear();
+        self.prev_index.clear();
         self.seen_keys.clear();
         self.valid = true;
         self.tape_id = tape_id;
@@ -134,7 +324,7 @@ impl RewindTargetCache {
         self.nodes_len = nodes.len();
         self.nodes_gen = nodes_gen;
         self.compaction_epoch = compaction_epoch;
-        self.baseline_synced = false;
+        self.baseline_synced = can_keep_baseline;
         self.has_duplicate_keys = has_dup;
         #[cfg(any(test, feature = "test-helpers"))]
         {
@@ -151,6 +341,12 @@ impl tracks::MotionState {
         (c.hits, c.rebuilds, c.unchanged_fast_frames, c.delta_fast_frames)
     }
 
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub fn rewind_cache_carry_stats(&self) -> (u64, u64) {
+        let c = self.rewind_cache.borrow();
+        (c.carried_slots, c.lookup_slots)
+    }
+
     #[inline]
     #[doc(hidden)] pub fn record_rewind(
         &self,
@@ -163,6 +359,14 @@ impl tracks::MotionState {
             return;
         }
         self.record_rewind_cold(clock, viewport, nodes, paint);
+    }
+
+    #[inline(always)]
+    fn rewind_spatial_scale(paint: &paint_state::PaintState, viewport: (f32, f32)) -> f32 {
+        if let Some(st) = paint.spatial.pure_scroll_stamp && st.scale > 0.0 && st.scale.is_finite() { return st.scale; }
+        let vp = paint.spatial.frame_vp;
+        let s = if viewport.0 > 0.0 && vp[2] > 0.0 { vp[2] / viewport.0 } else if viewport.1 > 0.0 && vp[3] > 0.0 { vp[3] / viewport.1 } else { 1.0 };
+        if s > 0.0 && s.is_finite() { s } else { 1.0 }
     }
 
     #[cold]
@@ -181,6 +385,7 @@ impl tracks::MotionState {
         }
         let writer_id = self.rewind_writer_id();
         if paint.drawn.len() == nodes.len() && paint.inh_scratch.len() == nodes.len() {
+            let scale = if paint.spatial.is_active() { Self::rewind_spatial_scale(paint, viewport) } else { 1.0 };
             if !self.has_secure_nodes {
                 if let Some((lists, nodes_gen)) =
                     crate::runtime::node_lists::lookup_fresh_node_lists(nodes)
@@ -191,14 +396,19 @@ impl tracks::MotionState {
                     let tape_id = tape.tape_id();
                     let nodes_ptr = nodes.as_ptr() as usize;
                     let nodes_len = nodes.len();
+                    let tape_synced = tape.can_record_unchanged(writer_id, viewport);
                     if !cache.matches(tape_id, nodes_ptr, nodes_len, nodes_gen, epoch) {
                         cache.rebuild(
                             tape_id,
                             nodes,
                             nodes_gen,
                             epoch,
-                            &lists.rewind_targets,
-                            |key| tape.lookup_slot(key),
+                            tape.serial(),
+                            tape.delta_epoch(),
+                            tape_synced,
+                            false,
+                            lists.rewind_targets(nodes),
+                            &|key| tape.lookup_slot(key),
                         );
                     } else {
                         #[cfg(any(test, feature = "test-helpers"))]
@@ -225,7 +435,7 @@ impl tracks::MotionState {
                             if !seen_now {
                                 continue;
                             }
-                            let drawn = paint.drawn[i];
+                            let drawn = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, i, paint.drawn[i]);
                             let opacity = paint.inh_scratch[i].opacity;
                             let drawn_bits = drawn.map(f32::to_bits);
                             let opacity_bits = opacity.to_bits();
@@ -285,8 +495,12 @@ impl tracks::MotionState {
                             nodes,
                             nodes_gen,
                             epoch_before,
-                            &lists.rewind_targets,
-                            |key| tape.lookup_slot(key),
+                            tape.serial(),
+                            tape.delta_epoch(),
+                            false,
+                            false,
+                            lists.rewind_targets(nodes),
+                            &|key| tape.lookup_slot(key),
                         );
                     }
                     tape.begin(clock, viewport);
@@ -297,7 +511,7 @@ impl tracks::MotionState {
                         if !seen_now {
                             continue;
                         }
-                        let drawn = paint.drawn[i];
+                        let drawn = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, i, paint.drawn[i]);
                         let opacity = paint.inh_scratch[i].opacity;
                         slot.last_drawn_bits = drawn.map(f32::to_bits);
                         slot.last_opacity_bits = opacity.to_bits();
@@ -333,7 +547,8 @@ impl tracks::MotionState {
                         continue;
                     }
                     let key = crate::rewind::StableKey::for_path(n.path.as_str(), n.id.0);
-                    let q = crate::rewind::quantize(paint.drawn[i], paint.inh_scratch[i].opacity);
+                    let drawn = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, i, paint.drawn[i]);
+                    let q = crate::rewind::quantize(drawn, paint.inh_scratch[i].opacity);
                     tape.sample_tagged_str(key, q, false, n.trace_name, || {
                         n.key.as_deref().unwrap_or(n.path.as_str())
                     });
@@ -353,7 +568,8 @@ impl tracks::MotionState {
                     continue;
                 }
                 let key = crate::rewind::StableKey::for_path(n.path.as_str(), n.id.0);
-                let q = crate::rewind::quantize(paint.drawn[i], paint.inh_scratch[i].opacity);
+                let drawn = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, i, paint.drawn[i]);
+                let q = crate::rewind::quantize(drawn, paint.inh_scratch[i].opacity);
                 tape.sample_tagged_str(key, q, secure, n.trace_name, || {
                     n.key.as_deref().unwrap_or(n.path.as_str())
                 });
@@ -431,8 +647,12 @@ impl tracks::MotionState {
                         nodes,
                         nodes_gen,
                         epoch,
-                        &lists.rewind_targets,
-                        |key| tape.lookup_slot(key),
+                        tape.serial(),
+                        tape.delta_epoch(),
+                        true,
+                        self.has_secure_nodes,
+                        lists.rewind_targets(nodes),
+                        &|key| tape.lookup_slot(key),
                     );
                 }
                 // Duplicate StableKeys follow first-sample-wins semantics in `Tape::record_sample`:
@@ -473,8 +693,9 @@ impl tracks::MotionState {
                             all_known = false;
                             break;
                         }
-                        let q =
-                            crate::rewind::quantize(paint.drawn[i], paint.inh_scratch[i].opacity);
+                        let scale = if paint.spatial.is_active() { Self::rewind_spatial_scale(paint, viewport) } else { 1.0 };
+                        let drawn = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, i, paint.drawn[i]);
+                        let q = crate::rewind::quantize(drawn, paint.inh_scratch[i].opacity);
                         let secure = has_secure && (n.in_secure() || n.is_secure());
                         deltas.push((slot_u64, q, secure));
                     }

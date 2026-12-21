@@ -80,7 +80,8 @@ pub struct ErasedCombobox {
 
 impl ErasedCombobox {
     /// Creates a type-erased headless combobox keyed `key` reading from `state` and routing
-    /// mutations through `lens`.
+    /// mutations through `lens`. Defaults `has_popup` to `Some(HasPopup::Dialog)` to match the
+    /// controlled `role("dialog")` popup (override or clear with [`Self::has_popup`]).
     #[inline]
     pub fn new(
         key: impl Into<String>,
@@ -121,7 +122,9 @@ impl ErasedCombobox {
             invalid: false,
             read_only: false,
             modal_wheel_outside: false,
-            has_popup: Some(HasPopup::Listbox),
+            // Matches the controlled `Popover` popup's `role("dialog")` (WAI-ARIA 1.2);
+            // override or clear with `has_popup(...)`.
+            has_popup: Some(HasPopup::Dialog),
             controls: true,
             wire_trigger_role: true,
             trigger: None,
@@ -274,6 +277,13 @@ impl ErasedCombobox {
                 if self.selected.is_empty() {
                     t = t.child(text(&self.placeholder).a11y_hidden());
                 } else {
+                    // Use effective `read_only` (not raw `self.read_only`): `disabled` overrides
+                    // `read_only` and keeps the disabled remove `button` mounted inside the chip.
+                    let copy_button_role = read_only && self.render_chip_with.is_none();
+                    let mut chips = row().key("chips").flex_wrap().shrink().min_w(0.0);
+                    if !copy_button_role {
+                        chips = chips.role("list");
+                    }
                     let remove_handler = self.remove.clone().or_else(|| self.choose.clone());
                     let selected_rc: Rc<[String]> = Rc::from(self.selected.as_slice());
                     for (index, (id, label)) in resolve_combobox_selected_labels(
@@ -325,14 +335,23 @@ impl ErasedCombobox {
                         };
                         chip = chip
                             .key(combobox_chip_key(&self.key, id))
-                            .role("group")
+                            .role(if copy_button_role { "button" } else { "listitem" })
                             .label(label)
                             .disabled(self.disabled)
                             .focusable(!self.disabled)
                             .tab_index(-1)
                             .keyboard_focus_only();
                         if !self.disabled {
-                            if !self.read_only {
+                            if copy_button_role {
+                                let copy_label = label.to_owned();
+                                chip = chip.press_on_return().chain_on_press(TxHandler::any(
+                                    move |tx| {
+                                        if !copy_label.is_empty() {
+                                            tx.copy(copy_label.as_str());
+                                        }
+                                    },
+                                ));
+                            } else if !self.read_only {
                                 let toggle_access = Rc::clone(&self.access);
                                 let toggle_search_change = self.search_change.clone();
                                 let toggle_current = self.selected.first().cloned();
@@ -398,8 +417,9 @@ impl ErasedCombobox {
                                     },
                                 ));
                         }
-                        t = t.child(chip);
+                        chips = chips.child(chip);
                     }
+                    t = t.child(chips);
                     if !self.disabled {
                         let trig_access = Rc::clone(&self.access);
                         let trig_key = self.key.clone();

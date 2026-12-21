@@ -37,12 +37,18 @@ mod fill_reuse_wrap_tests;
 mod fixed_wrap_evict_tests;
 #[cfg(test)]
 mod fresh_reuse_tests;
+#[cfg(test)]
+mod hanging_wrap_tests;
 mod flow;
 pub(crate) mod keying;
 mod layout;
 mod lazy;
 #[cfg(test)]
+mod latin1_defer_tests;
+#[cfg(test)]
 mod lazy_burst_tests;
+#[cfg(test)]
+mod lazy_compact_tests;
 #[cfg(test)]
 mod lazy_splice_tests;
 #[cfg(test)]
@@ -51,6 +57,12 @@ mod nowrap_tests;
 mod piece_tests;
 #[cfg(test)]
 mod prop_wrap_evict_tests;
+#[cfg(test)]
+mod range_bounds_tests;
+#[cfg(test)]
+mod rebreak_defer_extra_tests;
+#[cfg(test)]
+mod rebreak_defer_tests;
 #[cfg(test)]
 mod rebreak_transfer_tests;
 #[cfg(test)]
@@ -65,8 +77,12 @@ mod splice;
 #[cfg(test)]
 mod splice_tests;
 #[cfg(test)]
+mod switch_reuse_tests;
+#[cfg(test)]
 mod tests;
 mod types;
+#[cfg(test)]
+mod two_splice_guard_tests;
 #[cfg(test)]
 mod two_splice_tests;
 #[cfg(test)]
@@ -81,6 +97,7 @@ pub use lazy::AsciiLine;
 pub(crate) use lazy::{
     AsciiFastBreak, FixedWrapCfg, Lazy, scan_printable_or_tab, scan_printable_or_tab_mask,
 };
+#[doc(hidden)] pub use flow::{RangeBoundsCache, RangeEdgeBounds};
 pub(crate) use types::Top2Width;
 pub use types::*;
 use types::{inside, move_line_columns, no_wrap_ranges_in, pills_in, span_boxes_in, spans_in};

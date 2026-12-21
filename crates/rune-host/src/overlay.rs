@@ -363,6 +363,8 @@ impl Backing {
     /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub hidden_drawable: crate::window::HiddenDrawable,
+    #[cfg(target_os = "macos")]
+    pub(crate) hidden_drawable_drain: crate::window::surface::hidden_drawable::HiddenDrawableDrain,
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     #[doc(hidden)] pub materials: crate::window::shell_hooks::WindowsMaterials,
@@ -462,6 +464,12 @@ impl Backing {
         not(any(target_os = "macos", target_os = "ios", target_os = "android"))
     ))]
     #[doc(hidden)] pub wayland_globals: Option<crate::platform::layer_shell::SharedGlobalsHandle>,
+    /// Last `SyncKey` whose `DropInterest` was synced to this overlay's Wayland layer surface.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    #[doc(hidden)] pub layer_drop_sync: Option<crate::platform::wayland::drop::binding::SyncKey>,
     #[doc(hidden)] pub surface: surface::Surface,
     /// `OverlaySpec::release_gpu_when_hidden` or `release_gpu_after`.
     #[doc(hidden)] pub release: Release,
@@ -497,12 +505,16 @@ impl Backing {
     #[doc(hidden)] pub hidden_pace: crate::window::HiddenPace,
     /// Coalescing gate for this overlay's `WakeEvent::App` lane when connected to the event loop.
     #[doc(hidden)] pub app_woken: Option<crate::window::WakeGate>,
+    /// Set when the live accessibility adapter's waker fires so `a11y_turn` probes
+    /// `system_screen_reader_active()` only after an actual accessibility wake or attach.
+    #[doc(hidden)] pub a11y_woken: Option<Arc<AtomicBool>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[doc(hidden)] pub frame_wake: Option<Waker>,
     /// Windows: asks the loop for the frame whose swap chain has room (`WakeEvent::FrameSlot`).
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub slot_wake: Option<SlotWake>,
     #[doc(hidden)] pub meter: crate::frame::surface_stats::SurfaceMeter,
+    #[doc(hidden)] pub frame_reports: crate::frame::encoded::FrameReports,
     /// The display `refollow_pointer` last found the pointer on, away from the overlay's.
     #[doc(hidden)] pub refollow_away: Option<winit::monitor::MonitorHandle>,
     /// Originally resolved monitor pinned while shown under `follow_pointer == false` so
@@ -573,6 +585,8 @@ impl Backing {
         allow(dead_code)
     )]
     #[doc(hidden)] pub wayland_resize: sizing::WaylandResize,
+    /// Deadline after which staged layer updates bypass an unreturned `wl_surface.frame` callback.
+    #[doc(hidden)] pub staged_layer_deadline: Option<Instant>,
     /// Declarative content-sizing mode and optional `(min_size, max_size)` bounds.
     #[doc(hidden)] pub sizing: sizing::SizingConfig,
     /// Wayland layer-shell layer choice, exclusive zone, and full-edge spanning.
@@ -651,6 +665,10 @@ impl Backing {
     #[doc(hidden)] pub test_present_mode: Option<rune_gpu::PresentMode>,
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub test_layer_can_present: Option<bool>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub test_layer_staged: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub test_layer_staged_scale_only: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub test_window_backing: bool,
     #[cfg(any(test, feature = "test-hooks"))]

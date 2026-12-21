@@ -427,11 +427,6 @@ impl OverlayCore {
             self.place_or_sync_window(app.rt_mut(), event_loop, &w);
             return;
         }
-        #[cfg(all(
-            unix,
-            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-        ))]
-        let mut commit_layer = false;
         let Some(live) = self.surface.live_mut() else {
             return;
         };
@@ -449,20 +444,13 @@ impl OverlayCore {
             Backing::Layer(layer) => {
                 self.wayland_resize.step(sizing::WaylandResizeEvent::Reset);
                 layer.place(self.at);
-                commit_layer = true;
+                self.dirty = true;
             }
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Backing::Xwayland(_) => {
                 self.place_xwayland(app, Some(event_loop));
                 return;
             }
-        }
-        #[cfg(all(
-            unix,
-            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-        ))]
-        if commit_layer {
-            self.commit_live_layer();
         }
         if let Some(gpu) = self.gpu.clone()
             && let Some(live) = self.surface.live_mut()
@@ -635,7 +623,7 @@ impl OverlayCore {
                     && i64::from(point.0) < i64::from(p.x) + i64::from(s.width)
                     && i64::from(point.1) < i64::from(p.y) + i64::from(s.height)
             })
-            .filter(|target| window.current_monitor().as_ref() != Some(target))
+            .filter(|target| !window.current_monitor().as_ref().is_some_and(|cur| crate::overlay::options::same_monitor(cur, target)))
     }
 
     /// `refollow_pointer`'s check: the overlay moves once two checks in a row find the pointer
@@ -648,7 +636,7 @@ impl OverlayCore {
         point: (i32, i32),
     ) {
         let away = self.pointer_display_away(event_loop, point);
-        if away.is_some() && away == self.refollow_away {
+        if let Some(ref target) = away && self.refollow_away.as_ref().is_some_and(|prev| crate::overlay::options::same_monitor(prev, target)) {
             self.refollow_away = None;
             self.move_to_pointer_display(app, event_loop, point);
         } else {

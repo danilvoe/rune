@@ -30,6 +30,7 @@ pub mod appearance;
 #[doc(hidden)] pub mod cursor;
 #[doc(hidden)] pub mod display_link_recovery;
 #[doc(hidden)] pub mod document;
+#[doc(hidden)] pub mod caret;
 #[doc(hidden)] pub mod dot_cycle;
 #[doc(hidden)] pub mod drop;
 #[doc(hidden)] pub mod edr;
@@ -43,6 +44,7 @@ pub mod appearance;
 #[doc(hidden)] pub mod pointer;
 #[doc(hidden)] pub mod presence;
 mod presentation;
+#[doc(hidden)] pub mod remote_notification;
 #[doc(hidden)] pub mod restorable_state;
 #[doc(hidden)] pub mod services;
 #[doc(hidden)] pub mod surface;
@@ -65,7 +67,7 @@ mod presentation;
 #[doc(hidden)] pub use surface::layer_occluded;
 #[doc(hidden)] pub use surface::{
     PresumeShown, apply_wide_color_layer, disable_layer_actions, flush_launch_transaction,
-    flush_present_transaction, has_metal_device, launching, pin_contents, pin_contents_top_left,
+    flush_present_transaction, has_metal_device, has_metal_device_for, launching, pin_contents, pin_contents_top_left,
     present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity,
     surface_occluded, sync_contents_scale, window_occluded,
 };

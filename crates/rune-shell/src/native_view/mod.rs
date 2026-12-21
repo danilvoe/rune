@@ -132,7 +132,9 @@ use self::stub::Backend;
     web::register_native_views();
 }
 
-pub use rune_el::runtime_pods::native_view::{NativeViewId, NativeViewPlacement};
+pub use rune_el::runtime_pods::native_view::{
+    NativeViewId, NativeViewPlacement, NativeViewRoundedClip,
+};
 
 #[doc(hidden)] pub struct NativeViewInner {
     #[doc(hidden)] pub id: NativeViewId,
@@ -239,10 +241,19 @@ impl NativeView {
     }
 
     /// Whether the current target supports hosting a native view beneath Rune's canvas via
-    /// [`El::native_view_under`](crate::El::native_view_under) (`true` on macOS and Windows).
+    /// [`El::native_view_under`](crate::El::native_view_under) (`true` on macOS, Windows, and web).
+    ///
+    /// On web (`wasm32`), opaque WebGPU canvases dynamically promote to premultiplied alpha while an
+    /// under-host is active, whereas opaque 2D/WebGL2 fallback canvases degrade to
+    /// [`NativeViewPlacement::Above`] and suppress the hole punch. Linux currently stays
+    /// [`NativeViewPlacement::Above`]-only (X11 cannot stack a child window beneath its parent, and
+    /// Wayland `wl_subsurface.place_below` awaits a runtime capability query and scroll clipping).
     #[inline]
     pub const fn under_supported() -> bool {
-        cfg!(all(feature = "desktop-shell", any(target_os = "macos", target_os = "windows")))
+        cfg!(all(
+            feature = "desktop-shell",
+            any(target_os = "macos", target_os = "windows", target_arch = "wasm32")
+        ))
     }
 
     /// Stable process-unique identifier shared across all clones of this slot.

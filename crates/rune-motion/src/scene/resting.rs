@@ -11,9 +11,12 @@
 //! prefix invariant) into `Scene::nodes` from its exact resting pose.
 
 pub(super) mod arena;
+mod batch;
 mod present;
 mod promote;
 mod query;
+
+pub use query::RigidChildPose;
 
 use std::collections::VecDeque;
 
@@ -176,6 +179,8 @@ pub(super) struct RestingStore {
     pub(super) cascaded_active_gen: u32,
     /// Reusable BFS queue for `present_pending_resting` and `present_mixed_*`.
     pub(super) bfs_queue: VecDeque<present::RestingBfsItem>,
+    /// Reusable parent-batched BFS queue for `present_pending_resting` fast paths 1-2.
+    pub(super) batch_queue: Vec<batch::RestingBatch>,
     /// Reusable maximal pending-root buffer for `collect_maximal_pending_roots`.
     pub(super) pending_roots: Vec<u32>,
     /// Reusable `(depth, active_parent, resting_child)` seeds for `seed_marked_resting_bfs`.
@@ -185,6 +190,8 @@ pub(super) struct RestingStore {
     pub(super) promoted_active: VecDeque<(u32, present::BfsKey, usize, bool)>,
     /// Reusable active-parent slot buffer for `seed_marked_resting_bfs`.
     pub(super) touched_active_parents: Vec<u32>,
+    /// Reusable BFS queue for `promote_and_present_resting_subtree`.
+    pub(super) promote_work: VecDeque<promote::PromoteWorkItem>,
     pub(super) live: usize,
     /// Non-zero epoch stamped on newly inserted resting nodes; bumped in O(1) on `frame()` /
     /// `present()` whenever `has_unpresented` is set.
@@ -207,10 +214,12 @@ impl RestingStore {
             cascaded_active_marks: Vec::new(),
             cascaded_active_gen: 0,
             bfs_queue: VecDeque::new(),
+            batch_queue: Vec::new(),
             pending_roots: Vec::new(),
             active_seeds: Vec::new(),
             promoted_active: VecDeque::new(),
             touched_active_parents: Vec::new(),
+            promote_work: VecDeque::new(),
             live: 0,
             current_epoch: 1,
             has_unpresented: false,
@@ -293,29 +302,6 @@ impl RestingStore {
         }
     }
 
-    /// Releases transient BFS and cascade scratch buffers back to zero capacity on compact/rest.
-    pub(super) fn trim_scratch(&mut self) {
-        if self.cascaded_active_marks.capacity() > 0 {
-            self.cascaded_active_marks = Vec::new();
-            self.cascaded_active_gen = 0;
-        }
-        if self.bfs_queue.capacity() > 0 {
-            self.bfs_queue = VecDeque::new();
-        }
-        if self.pending_roots.capacity() > 0 {
-            self.pending_roots = Vec::new();
-        }
-        if self.active_seeds.capacity() > 0 {
-            self.active_seeds = Vec::new();
-        }
-        if self.promoted_active.capacity() > 0 {
-            self.promoted_active = VecDeque::new();
-        }
-        if self.touched_active_parents.capacity() > 0 {
-            self.touched_active_parents = Vec::new();
-        }
-    }
-
     pub(super) fn estimated_bytes(&self) -> usize {
         self.nodes
             .capacity()
@@ -342,6 +328,7 @@ impl RestingStore {
                     .capacity()
                     .saturating_mul(size_of::<present::RestingBfsItem>()),
             )
+            .saturating_add(self.batch_queue.capacity().saturating_mul(size_of::<batch::RestingBatch>()))
             .saturating_add(self.pending_roots.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(
                 self.active_seeds
@@ -354,6 +341,11 @@ impl RestingStore {
                     .saturating_mul(size_of::<(u32, present::BfsKey, usize, bool)>()),
             )
             .saturating_add(self.touched_active_parents.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(
+                self.promote_work
+                    .capacity()
+                    .saturating_mul(size_of::<promote::PromoteWorkItem>()),
+            )
     }
 }
 
@@ -378,6 +370,7 @@ pub(super) struct RestingPose {
     pub(super) rest_x64: f64,
     pub(super) rest_y64: f64,
     pub(super) moving: bool,
+    pub(super) anc_moving: bool,
     pub(super) anc_parent_intent: u32,
 }
 
@@ -564,6 +557,7 @@ impl Scene {
             None
         } else {
                 self.mutation_gen = self.mutation_gen.wrapping_add(1);
+                self.presence_gen = self.presence_gen.wrapping_add(1);
                 let (transition_id, landed_identity) = match transition {
                     None => (self.transitions.intern_default_fresh(id), false),
                     Some(t) => {
@@ -755,6 +749,7 @@ impl Scene {
                 continue;
             }
             self.bump_mutation_gen();
+            self.bump_presence_gen();
             let rn = self.resting.nodes[idx as usize];
             let id = rn.id;
             if rn.has_pending_frame() {

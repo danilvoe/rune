@@ -29,7 +29,7 @@ pub use watch::DisplayEvent;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[doc(hidden)] pub use watch::{ActiveSpaceWatch, DisplayWatch};
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// The native windows made on this thread, to read monitors from.
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     static WINDOWS: RefCell<Vec<Weak<Window>>> = const { RefCell::new(Vec::new()) };
@@ -367,7 +367,7 @@ fn display_from_monitor_id(
         position,
         size,
         scale,
-        primary: primary == Some(&monitor),
+        primary: primary.is_some_and(|p| crate::overlay::options::same_monitor(p, &monitor)),
     }
 }
 

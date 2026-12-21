@@ -39,38 +39,38 @@ use queue::{handler_name_for, stall_path};
     ),
     FocusControl(String),
     /// The pointer entered a `focus_highlight` row (`Some`) or left every such row.
-    HoverFocus(Option<String>),
+    HoverFocus(Option<types::NodePath>),
     Dismiss(String),
-    PointerMove(String, PointerEvent),
+    PointerMove(types::NodePath, PointerEvent),
     /// `El::pointer_lock`: coalesced relative mouse delta `[dx, dy]` in points.
-    PointerLockMotion(String, [f32; 2]),
-    Hover(String),
-    HoverChange(String, bool),
+    PointerLockMotion(types::NodePath, [f32; 2]),
+    Hover(types::NodePath),
+    HoverChange(types::NodePath, bool),
     /// `El::on_pressing_change`: passive press-ownership observer (path, pressing, press id).
-    PressingChange(String, bool, u64),
+    PressingChange(types::NodePath, bool, u64),
     /// `El::on_selection_change`.
-    SelectionChange(String, crate::SelectionChange),
-    AtBottom(String, bool),
-    ScrollSnap(String, Option<std::rc::Rc<str>>),
-    GrowthSettled(String),
+    SelectionChange(types::NodePath, crate::SelectionChange),
+    AtBottom(types::NodePath, bool),
+    ScrollSnap(types::NodePath, Option<std::rc::Rc<str>>),
+    GrowthSettled(types::NodePath),
     AnimComplete {
-        path: Option<String>,
+        path: Option<types::NodePath>,
         token: u64,
         finished: bool,
     },
-    FarFromBottom(String, bool),
-    NearTop(String, bool),
-    VisibleRows(String, std::ops::Range<usize>),
-    FullyVisibleRows(String, std::ops::Range<usize>),
-    VisibleRowsDetail(String, crate::el::VisibleRows),
-    Layout(String, [f32; 4]),
-    ScreenLayout(String, [f32; 4]),
+    FarFromBottom(types::NodePath, bool),
+    NearTop(types::NodePath, bool),
+    VisibleRows(types::NodePath, std::ops::Range<usize>),
+    FullyVisibleRows(types::NodePath, std::ops::Range<usize>),
+    VisibleRowsDetail(types::NodePath, crate::el::VisibleRows),
+    Layout(types::NodePath, [f32; 4]),
+    ScreenLayout(types::NodePath, [f32; 4]),
     /// `El::on_drawn_layout`; true when only a live value, scroll or animation moved it.
-    DrawnLayout(String, [f32; 4], bool),
+    DrawnLayout(types::NodePath, [f32; 4], bool),
     /// `El::on_visible`: the element came on screen or left it.
-    Visible(String, bool),
+    Visible(types::NodePath, bool),
     /// `El::on_intersection`: the element crossed a configured ratio threshold.
-    Intersection(String, crate::IntersectionEntry),
+    Intersection(types::NodePath, crate::IntersectionEntry),
     Press(String, crate::PointerButton, bool, Option<PointerEvent>, u32), // true for a touch tap, consecutive press count
     DoublePress(String, bool, Option<PointerEvent>, u32),                 // true for a touch double tap, consecutive press count
     /// `El::on_middle_press`.
@@ -78,32 +78,32 @@ use queue::{handler_name_for, stall_path};
     /// `El::on_press_with`: pointer-only modifier-chord press (path, down-time modifiers, touch tap, press point, press count).
     ModifiedPress(String, crate::Mods, bool, Option<PointerEvent>, u32),
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
-    AnyPress(String, crate::PointerButton, PointerEvent),
+    AnyPress(types::NodePath, crate::PointerButton, PointerEvent),
     /// A text's link, the button that clicked it, whether it was a touch tap, its pointer point, and consecutive press count.
     Link(String, usize, crate::PointerButton, bool, Option<PointerEvent>, u32),
     /// `El::on_link_secondary`: the text, its link, the press, whether a real pointer triggered it, and consecutive press count.
     LinkSecondary(String, usize, PointerEvent, bool, u32),
     /// `El::on_link_hover`: the text, hovered link id (or `None` on leave), hit line box
     /// `[left, top, width, height]` in window points, and whether any mouse button was held.
-    LinkHover(String, Option<String>, Option<[f32; 4]>, bool),
+    LinkHover(types::NodePath, Option<String>, Option<[f32; 4]>, bool),
     /// `El::on_hover_offset`: the text, hovered source byte offset (or `None` on leave), and
     /// whether any mouse button was held.
-    TextHoverOffset(String, Option<usize>, bool),
+    TextHoverOffset(types::NodePath, Option<usize>, bool),
     SecondaryPress(String, PointerEvent, u32),
     /// A same-frame outside secondary press that dismissed a menu modal on Windows and waits for
     /// the dismissal to commit and rebuild hit-testing before resolving what lies under it.
     SecondaryRepost {
         inner: Box<SecondaryRepost>,
     },
-    Drag(String, Drag, crate::PointerButton),
+    Drag(types::NodePath, Drag, crate::PointerButton),
     /// A held press's drag hearing the pointer again (`Tx::drag_repeat_after`).
-    DragRepeat(String, Drag, crate::PointerButton),
-    DragStart(String),
-    DragEnd(String, crate::DragOutcome),
+    DragRepeat(types::NodePath, Drag, crate::PointerButton),
+    DragStart(types::NodePath),
+    DragEnd(types::NodePath, crate::DragOutcome),
     /// A phase of an `El::on_edge_drag` swipe (`runtime/input/edge_drag.rs`).
-    EdgeDrag(String, Drag),
-    LongPress(String, PointerEvent),
-    LongPressDrag(String, Drag),
+    EdgeDrag(types::NodePath, Drag),
+    LongPress(types::NodePath, PointerEvent),
+    LongPressDrag(types::NodePath, Drag),
     /// A file drag from another app moved, left, or dropped (`drop_dispatch`).
     Files(drop_dispatch::FileEvent),
     /// An in-app typed payload drag started, hovered, dropped, or ended (`app_drag`).
@@ -123,12 +123,12 @@ use queue::{handler_name_for, stall_path};
     /// phases (`runtime/input/gesture.rs`).
     Wheel(Box<WheelAction>),
     /// A non-modal scrim's `El::wheel_dismiss_below` dismissal on an outside wheel.
-    ScrimWheelDismiss(String),
+    ScrimWheelDismiss(types::NodePath),
     /// An outside wheel that dismissed a modal (`El::modal_wheel_outside`) or non-modal scrim
     /// (`El::wheel_dismiss_below`) and waits for the dismissal to commit and rebuild hit-testing
     /// before routing to what lies under it.
     WheelRepost(Box<WheelRepost>),
-    Gesture(Vec<String>, gesture_dispatch::Gesture),
+    Gesture(Vec<types::NodePath>, gesture_dispatch::Gesture),
     Touch(touch_input::RawTouchAction),
     GestureArena(super::arena::GestureArenaAction),
     Ime(Ime),
@@ -219,25 +219,27 @@ use queue::{handler_name_for, stall_path};
 /// Boxed payload for [`Action::Wheel`].
 #[doc(hidden)] pub struct WheelAction {
     #[doc(hidden)] pub gesture: crate::machine::Attempt,
-    #[doc(hidden)] pub chain: Option<Vec<String>>,
+    #[doc(hidden)] pub chain: Option<Vec<types::NodePath>>,
     #[doc(hidden)] pub ev: crate::WheelEvent,
     #[doc(hidden)] pub phased: bool,
+    #[doc(hidden)] pub sub_detent: bool,
 }
 
-// `Drag` / `DragRepeat` still sit inline (200 B); `Files`, `AppDrag`, `Wheel`, `WheelRepost`,
-// and `SecondaryRepost` are boxed/packed so `Action` never regresses above 208 B.
+// `Drag` and `DragRepeat` sit inline (`NodePath` + `Drag` + `PointerButton`, 188 B payload);
+// `Files`, `AppDrag`, `Wheel`, `WheelRepost`, and `SecondaryRepost` are boxed/packed so `Action`
+// never regresses above 192 B.
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Action>() <= 208);
+const _: () = assert!(std::mem::size_of::<Action>() <= 192);
 
 /// What an outside wheel dismissed before [`WheelRepost`] routes to what lies beneath.
 #[doc(hidden)] pub enum WheelRepostTarget {
     Modal {
-        modal: String,
-        outer: Option<String>,
+        modal: types::NodePath,
+        outer: Option<types::NodePath>,
     },
     Scrim {
-        scrim: String,
-        outer: Option<String>,
+        scrim: types::NodePath,
+        outer: Option<types::NodePath>,
     },
 }
 
@@ -247,6 +249,7 @@ const _: () = assert!(std::mem::size_of::<Action>() <= 208);
     #[doc(hidden)] pub gesture: crate::machine::Attempt,
     #[doc(hidden)] pub ev: crate::WheelEvent,
     #[doc(hidden)] pub phased: bool,
+    #[doc(hidden)] pub sub_detent: bool,
 }
 
 fn invoke_drag(
@@ -299,6 +302,7 @@ impl RuntimeCore {
                 self.handler_location(&action),
             )
         };
+        let _wd_phase = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Handler);
         let stall = crate::runtime::tooling_hooks::Stall::start();
         let timed = self
             .interaction_note(&action)
@@ -306,10 +310,13 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         let checks = self.frame.live_checks();
         let res = self.dispatch_action(app, action, press_activation, mods_snapshot, tx);
-        if res.ran
-            && let Some((note, started)) = timed
-        {
-            self.interaction_ran(note, started);
+        if res.ran {
+            self.commit.note_state_mutated();
+            if let Some((note, started)) = timed {
+                self.interaction_ran(note, started);
+            }
+        } else if res.retained_only {
+            self.commit.note_retained_state_mutated();
         }
         #[cfg(debug_assertions)]
         if res.ran && checks == self.frame.live_checks() && name.starts_with("on_") {
@@ -358,7 +365,8 @@ impl RuntimeCore {
         // paragraphs only on the action's target subtree or focused node. Typing at the caret
         // needs none, and unrelated off-target `by_line` blocks stay on background `fill_text`.
         if reads_text_layout(&action)
-            && (!self.paint.text_rows.is_empty()
+            && (self.tree.has_released_text_layouts
+                || !self.paint.text_rows.is_empty()
                 || self
                     .tree
                     .fresh_input_indices()
@@ -649,21 +657,21 @@ impl RuntimeCore {
         if self.is_node_read_only(i) || self.node_disabled(i) {
             return None;
         }
-        let input = self.tree.nodes[i].input.as_deref()?;
+        let input = self.tree.node(i).input.as_deref()?;
         if !input.coalesce_edits || input.access.is_none() || input.edit.is_composing() {
             return None;
         }
         let len = self.tree.nodes.len();
         let has_preview = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
             crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
-                .or_else(|| self.tree.nodes.get(j)?.parent())
+                .or_else(|| self.tree.get_node(j)?.parent())
                 .filter(|&p| p < len)
         })
         .take(len)
-        .any(|j| self.tree.nodes[j].focus.key_preview.is_some());
+        .any(|j| self.tree.node(j).focus.key_preview.is_some());
         let key_route_stable = !has_preview
             && input.key.is_none()
-            && self.tree.nodes[i].focus.physical.is_none()
+            && self.tree.node(i).focus.physical.is_none()
             && !app.has_on_key_capture()
             && !self.kbd.keymap.is_routing_active()
             && self.active_key_layer().is_none()

@@ -333,11 +333,21 @@ impl CpuFrameBackend for LinuxCpuFrame {
             }
             Err(Some((why, cause_idx))) => {
                 let escalation = mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation;
+                let gpu_unavailable = gpu_failed || matches!(escalation, NeedsGpuEscalation::GpuUnavailable);
+                let waits_for_gpu = matches!(
+                    escalation,
+                    NeedsGpuEscalation::ProbeHardwareOnly | NeedsGpuEscalation::EscalateAllowSoftware
+                );
                 if needs_gpu_log.take(escalation) {
-                    log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, !gpu_failed);
+                    log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, waits_for_gpu);
                 }
-                if gpu_failed && !first_frame_ready {
-                    host.give_up_surface("the window needs a GPU to draw, and none could be made".into());
+                if gpu_unavailable && !first_frame_ready {
+                    let msg = if gpu_failed {
+                        "the window needs a GPU to draw, and none could be made"
+                    } else {
+                        "the window needs a GPU to draw, and GPU handover is disabled"
+                    };
+                    host.give_up_surface(msg.into());
                     return RenderPrep::Abort;
                 }
                 match escalation {
@@ -347,7 +357,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
                     }
                     NeedsGpuEscalation::EscalateAllowSoftware => host.start_gpu_for_needs_gpu(),
                 }
-                if !gpu_failed {
+                if !gpu_unavailable && waits_for_gpu {
                     host.idle = false;
                     if let Some(l) = host.win.as_mut() { l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME)); }
                 }
@@ -375,6 +385,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let upload = plan.upload_plan(size, cpu.frames.stride());
         let put = Put::from_plan(upload, owed);
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
+        let _present_wd = crate::watchdog::enter_present();
         // winit asks the compositor for the next frame's time with what is committed now.
         let armed = owed || !plan.is_empty() || cpu.frames.commits_empty();
         if armed { l.window.pre_present_notify(); }

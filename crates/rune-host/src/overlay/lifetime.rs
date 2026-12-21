@@ -83,11 +83,12 @@ impl OverlayCore {
         let dark = crate::platform::preferences::reread_dark().unwrap_or(self.dark);
         self.dark = dark;
         rt.set_system_dark(dark);
+        let _ = Self::take_a11y_woken(self.a11y_woken.as_deref());
         crate::input::host_events::refresh_accessibility_preferences(rt);
         if !was_dirty && rt.stale() {
             self.dirty = true;
         }
-        self.accent_changed(rt, crate::platform::accent::reread());
+        self.accent_changed(rt, crate::platform::accent::reread_for(dark));
         self.scroll_bars_changed(rt, crate::platform::scroll_bars::reread());
     }
 
@@ -140,7 +141,9 @@ impl OverlayCore {
             if let Some(gpu) = self.gpu.clone() { self.rescale(app, &gpu, crate::window::backing_scale(&window)); }
             if self.surface.live().is_none() { return; }
             #[cfg(target_os = "macos")]
-            self.restore_hidden_drawable();
+            if self.restore_hidden_drawable_internal() {
+                app.rt_mut().invalidate();
+            }
             // Retained alpha-zero hosts already have pixels. A hidden update must reach
             // the surface before exposing it, rather than flashing the old frame.
             if !fading { self.refresh_for_reveal_at(app, crate::time::now()); }
@@ -149,7 +152,7 @@ impl OverlayCore {
             // A retained macOS panel drew while hidden during prewarm and does not mark itself
             // dirty on reveal, so exposing its retained pixels is the first visible present.
             if frame::retained_reveal_presents(self.retained(), self.dirty, self.surface.live().is_some()) {
-                frame::record_presented(false);
+                frame::record_presented(false, app.rt().text.async_fallbacks_unresolved());
             }
         }
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
@@ -206,7 +209,7 @@ impl OverlayCore {
         self.fit_for_show_in(app, Some(event_loop));
         self.resolve_size(event_loop);
         if wayland {
-            match self.start_layer(event_loop, showing, app.rt().has_secure_focus()) {
+            match self.start_layer(event_loop, showing, app.rt()) {
                 super::layer_configure::StartLayer::Started => {
                     // An earlier attempt's failure no longer holds while waiting for initial configure.
                     crate::sync::lock_unpoisoned(&self.shared.failure).take();

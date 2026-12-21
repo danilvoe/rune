@@ -121,7 +121,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         rows: &std::ops::Range<f32>, link_fx: &links::LinkFx,
         mut meta: Option<&mut Vec<(&'static str, Option<crate::DecorationStyle>)>>,
     ) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return false };
         let flow = laid.view();
         let clen = spec.display_str(n.input.as_deref()).len();
@@ -146,9 +146,13 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
                 let icons_from = self.paint.pill_icons_scratch.len();
                 let images_from = self.paint.pill_images_scratch.len();
                 // Elided text draws its decorations and pills over the drawn string's offsets.
-                let pills_here = has_pills.then(|| piece.pills(&spec.cold.pills));
-                let drawn_pills = pills_here.as_deref().and_then(|ph| n.elided.map(|e| e.pills(ph)));
-                let pills = drawn_pills.as_deref().or(pills_here.as_deref()).unwrap_or(&[]);
+                let pills_here = if has_pills {
+                    piece.pills_into(&spec.cold.pills, &mut self.paint.piece_pills_scratch)
+                } else {
+                    &[]
+                };
+                let drawn_pills = (!pills_here.is_empty()).then_some(pills_here).and_then(|ph| n.elided.map(|e| e.pills(ph)));
+                let pills = drawn_pills.as_deref().unwrap_or(pills_here);
                 if !pills.is_empty() {
                     crate::text::pill_chips_with_images_in_lines(
                         layout, lines.clone(), pills, spec.style.size, s, d_origin, pill_bg,
@@ -157,10 +161,10 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
                     if let Some(m) = meta.as_mut() { m.resize(self.paint.deco_scratch.len(), ("span_background", None)); }
                 }
                 if has_span_boxes {
-                    let span_boxes_here = piece.span_boxes(&spec.cold.span_boxes);
-                    let drawn_boxes = n.elided.map(|e| e.span_boxes(&span_boxes_here));
+                    let span_boxes_here = piece.span_boxes_into(&spec.cold.span_boxes, &mut self.paint.piece_span_boxes_scratch);
+                    let drawn_boxes = (!span_boxes_here.is_empty()).then_some(span_boxes_here).and_then(|sb| n.elided.map(|e| e.span_boxes(sb)));
                     crate::text::span_box_decorations_in_lines(
-                        layout, lines.clone(), drawn_boxes.as_deref().unwrap_or(&span_boxes_here),
+                        layout, lines.clone(), drawn_boxes.as_deref().unwrap_or(span_boxes_here),
                         spec.style.size, s, d_origin, &mut self.paint.deco_scratch,
                     );
                     if let Some(m) = meta.as_mut() { m.resize(self.paint.deco_scratch.len(), ("span_background", None)); }
@@ -216,6 +220,8 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
                     }
                 }
             }
+            self.paint.piece_pills_scratch.clear();
+            self.paint.piece_span_boxes_scratch.clear();
         }
         if !spec.cold.highlights.is_empty() {
             let drawn = n.elided.map(|e| e.highlights(&spec.cold.highlights));
@@ -404,7 +410,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         let &TextLeaf {
             i, s, srgb, o, color, tk, raster, scale_motion, x0, x1, rest_origin, still_origin, glide, clip, fade, ..
         } = leaf;
-        let (Some(spec), Some(laid)) = (&self.tree.nodes[i].text(), &self.tree.nodes[i].text_layout()) else { return };
+        let (Some(spec), Some(laid)) = (&self.tree.node(i).text(), &self.tree.node(i).text_layout()) else { return };
         let flow = laid.view();
         let blocks = spec.cold.blocks.iter().any(|&b| b != crate::edit::Block::Paragraph);
         let line_fills = !spec.cold.line_fills.is_empty();
@@ -419,7 +425,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
             emit_block_decorations(&mut self.instances, &mut self.text, &mut self.images, &mut self.paint.glyph_scratch, &text_paint);
         }
         if line_fills {
-            let drawn = self.tree.nodes[i].elided.map(|e| e.line_fills(&spec.cold.line_fills));
+            let drawn = self.tree.node(i).elided.map(|e| e.line_fills(&spec.cold.line_fills));
             emit_line_fills(&mut self.instances, drawn.as_deref().unwrap_or(&spec.cold.line_fills), &text_paint);
         }
     }
@@ -445,7 +451,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         {
             return None;
         }
-        let spec = self.tree.nodes[i].text()?;
+        let spec = self.tree.node(i).text()?;
         if opening {
             rune_core::sort::sort_by_u64_key_stable(&mut self.paint.deco_scratch, |d| {
                 (u64::from(d.line_index) << 8) | u64::from(Self::deco_sort_key(d))
@@ -486,7 +492,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         let TextLeaf {
             i, s, srgb, now, o, color, tk, raster, resting_image, rest_origin: base_rest, glide, clip, fade, shown, shown_x, ..
         } = *leaf;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (n.text(), n.text_layout()) else { return };
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let deco_time = self.scene.store().node_time(n.id);
@@ -540,7 +546,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         }
         self.paint.pill_icons_scratch.clear();
         let invert_inline = self.host.system_invert_colors
-            && self.tree.nodes[i].vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(true);
+            && self.tree.node(i).vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(true);
         let mut inline_image_wake: Option<f64> = None;
         let mut pill_images = std::mem::take(&mut self.paint.pill_images_scratch);
         for (pixels, px, at, img_byte) in pill_images.drain(..) {
@@ -561,7 +567,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         self.paint.pill_images_scratch = pill_images;
         for idx in 0..self.paint.bare_all_scratch.len() {
             let (pill_idx, at, px) = self.paint.bare_all_scratch[idx];
-            let Some(pill) = self.tree.nodes[i].text().and_then(|sp| sp.cold.pills.get(pill_idx)) else { continue };
+            let Some(pill) = self.tree.node(i).text().and_then(|sp| sp.cold.pills.get(pill_idx)) else { continue };
             let Some(b) = pill.bare.as_deref() else { continue };
             let mut at = [
                 base_rest[0] + (at[0] - base_d_origin[0]) * tk,

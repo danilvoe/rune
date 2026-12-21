@@ -91,13 +91,15 @@ impl Host {
     /// The window as a reveal finds it.
     fn found(&self) -> Found {
         let Some(w) = &self.win else { return Found::Missing };
-        found_for_window(self.life, w.is_minimized_native(), self.wayland)
+        found_for_window(self.life, w.is_minimized_native(), w.is_visible_native(), self.wayland)
     }
 
     /// Brings the window on screen (`Reveal`); a window closed for good stays closed.
     #[doc(hidden)] pub fn reveal(&mut self, event_loop: &ActiveEventLoop, reveal: Reveal, mut token: Option<String>) {
         if self.life.finished() || self.poll_gpu_loss() { return; }
         let mut built = false;
+        #[cfg(target_os = "macos")]
+        let mut restored_hidden = false;
         #[cfg(target_os = "windows")]
         let mut restore_maximized = false;
         #[cfg(not(target_os = "windows"))]
@@ -106,7 +108,8 @@ impl Host {
             match effect {
                 RevealEffect::ReadSystem => {
                     let rt = self.app.rt_mut();
-                    rt.set_system_accent(crate::platform::accent::reread());
+                    let accent_dark = crate::platform::accent::initial_dark(self.args.theme.as_deref());
+                    rt.set_system_accent(crate::platform::accent::reread_for_scheme(self.color_scheme, accent_dark));
                     rt.set_system_scroll_bars_state(crate::platform::scroll_bars::reread().with_override(self.args.scroll_bars));
                     crate::input::host_events::refresh_accessibility_preferences(rt);
                 }
@@ -143,9 +146,12 @@ impl Host {
                         };
                         crate::platform::x11::skip_taskbar::apply_before_remap(&w.window, true, level);
                     }
-                    if let Some(w) = &mut self.win { w.show(focus); }
                     #[cfg(target_os = "macos")]
-                    self.sync_metal_surface_host_occluded(false);
+                    {
+                        self.sync_metal_surface_host_occluded(false);
+                        restored_hidden |= self.win.as_ref().is_some_and(|w| w.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk);
+                    }
+                    if let Some(w) = &mut self.win { w.show(focus); }
                     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                     if !self.wayland
                         && self.linux_window.skip_taskbar
@@ -162,7 +168,16 @@ impl Host {
                     self.sync_window_backdrop(true);
                 }
                 RevealEffect::Unminimize => {
-                    if let Some(w) = &self.win {
+                    #[cfg(target_os = "macos")]
+                    self.sync_metal_surface_host_occluded(false);
+                    if let Some(w) = &mut self.win {
+                        #[cfg(target_os = "macos")]
+                        {
+                            restored_hidden |= w.restore_hidden_drawable_internal();
+                            if !w.is_panel() {
+                                w.native.prime.arm_window(crate::time::now());
+                            }
+                        }
                         unminimize_window(w, true, restore_maximized);
                         #[cfg(target_os = "macos")]
                         self.native_handle.refresh_macos_minimized(&w.window);
@@ -215,10 +230,18 @@ impl Host {
                     self.native_handle.native.number.store(native_window_number(&w.window).unwrap_or(0), Ordering::Release);
                 },
                 RevealEffect::Focus => if !self.no_activate() { self.activate(event_loop, token.take()); },
-                RevealEffect::Redraw => if let Some(w) = &self.win { w.request_redraw() },
+                RevealEffect::Redraw => {
+                    if let Some(w) = &self.win { w.request_redraw(); }
+                    #[cfg(target_os = "macos")]
+                    if restored_hidden { self.trigger_macos_launch_redraw(event_loop); }
+                }
                 // No settle, frame, surface configure or acquisition on a cached reveal, unless
                 // the refreshed frame left motion running.
-                RevealEffect::RedrawIfMoving => if !self.idle && let Some(w) = &self.win { w.request_redraw() },
+                RevealEffect::RedrawIfMoving => {
+                    if !self.idle && let Some(w) = &self.win { w.request_redraw(); }
+                    #[cfg(target_os = "macos")]
+                    if restored_hidden { self.trigger_macos_launch_redraw(event_loop); }
+                }
             }
         }
     }
@@ -287,6 +310,21 @@ impl Host {
     #[doc(hidden)] pub fn focus(&mut self, event_loop: &ActiveEventLoop) {
         if self.inspect_background_locked() {
             return;
+        }
+        #[cfg(target_os = "macos")]
+        let unminimizing = if self.life.shown() && let Some(w) = self.win.as_mut() {
+            let _ = w.restore_hidden_drawable_internal();
+            let was_min = w.is_minimized_native() && !w.is_panel();
+            if was_min {
+                w.native.prime.arm_window(crate::time::now());
+            }
+            was_min
+        } else {
+            false
+        };
+        #[cfg(target_os = "macos")]
+        if unminimizing {
+            self.sync_metal_surface_host_occluded(false);
         }
         let Some(w) = self.shown_win() else { return };
         unminimize_window(w, w.is_minimized_native(), false);

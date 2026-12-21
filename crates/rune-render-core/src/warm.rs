@@ -57,6 +57,8 @@ pub struct WarmRenderer {
     #[doc(hidden)]
     pub globals: rune_staging::OwnedBuffer,
     #[doc(hidden)]
+    pub spatial_buf: rune_staging::OwnedBuffer,
+    #[doc(hidden)]
     pub atlas: rune_staging::OwnedTexture,
     #[doc(hidden)]
     pub uber: variant::Uber,
@@ -157,6 +159,7 @@ impl Renderer {
             bind_group,
             bind_layout,
             globals,
+            spatial_buf,
             atlas,
             uber,
             lcd,
@@ -227,6 +230,7 @@ impl Renderer {
             bind_group,
             bind_layout,
             globals,
+            spatial_buf,
             atlas,
             uber,
             lcd,
@@ -302,6 +306,7 @@ impl Renderer {
         self.uploads.give_back_instances();
         self.uploads.give_back_rect();
         self.uploads.trim();
+        self.set_edr_headroom(1.0);
         self.image_batches.clear();
         self.count = 0;
         self.ground = None;
@@ -348,6 +353,7 @@ impl Renderer {
             bind_group,
             bind_layout,
             globals,
+            spatial_buf,
             atlas,
             uber,
             lcd,
@@ -419,6 +425,7 @@ impl Renderer {
             bind_group,
             bind_layout,
             globals,
+            spatial_buf,
             atlas,
             uber,
             lcd,

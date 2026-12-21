@@ -20,7 +20,7 @@ use crate::time::Instant;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
 use crate::window::tooling_hooks::{TraceFrameTiming, TraceHandle};
 use crate::window::DriverBridge;
-use crate::window::chrome::sync_platform_core;
+use crate::window::chrome::platform_sync::{sync_platform_core_without_tooltip, sync_win32_help_tooltip};
 use crate::window::host::draw::display_hz;
 use crate::window::host::render::FrameProfile;
 use crate::window::host::stepping::FrameMove;
@@ -93,6 +93,17 @@ use crate::window::surface::damage::Damage;
     app.has_compositor() && (app.compositor_draws_own() || app.rt().paint.has_compositor_markers())
 }
 
+struct DragFrameHooks<'a> {
+    pre_present: &'a mut dyn FnMut(),
+    post_step: &'a mut dyn FnMut(&mut crate::runtime::RuntimeCore),
+}
+
+struct DragFrameRun {
+    size: (u32, u32),
+    phase: DragFramePhase,
+    frame_scope: crate::frame::stage::FrameStageScope,
+}
+
 /// Runs one drag-sync frame against `seam` and feeds every presented-frame consumer.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn run_drag_frame<S: DragSeam>(
@@ -104,6 +115,35 @@ use crate::window::surface::damage::Damage;
     size: (u32, u32),
     phase: DragFramePhase,
     pre_present: impl FnOnce(),
+) -> Result<DragFrameOutcome, String> {
+    let mut pre_present = Some(pre_present);
+    run_drag_frame_with_post_step(
+        sync,
+        gpu,
+        renderer,
+        consumers,
+        seam,
+        (size, phase),
+        &mut DragFrameHooks {
+            pre_present: &mut || {
+                if let Some(f) = pre_present.take() {
+                    f();
+                }
+            },
+            post_step: &mut |_| {},
+        },
+    )
+}
+
+#[inline(never)]
+fn run_drag_frame_with_post_step(
+    sync: &mut DragResizeSync,
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    consumers: &mut DragFrameConsumers<'_>,
+    seam: &mut dyn DragSeam,
+    (size, phase): ((u32, u32), DragFramePhase),
+    hooks: &mut DragFrameHooks<'_>,
 ) -> Result<DragFrameOutcome, String> {
     if gpu.is_lost() {
         return Err("GPU device lost during drag".into());
@@ -119,26 +159,22 @@ use crate::window::surface::damage::Damage;
         renderer,
         consumers,
         seam,
-        size,
-        phase,
-        pre_present,
-        frame_scope,
+        DragFrameRun { size, phase, frame_scope },
+        hooks,
     );
     consumers.frame_reports.end_attempt(saved_attempt);
     result
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_drag_frame_inner<S: DragSeam>(
+#[inline(never)]
+fn run_drag_frame_inner(
     sync: &mut DragResizeSync,
     gpu: &Gpu,
     renderer: &mut Renderer,
     consumers: &mut DragFrameConsumers<'_>,
-    seam: &mut S,
-    size: (u32, u32),
-    phase: DragFramePhase,
-    pre_present: impl FnOnce(),
-    mut frame_scope: crate::frame::stage::FrameStageScope,
+    seam: &mut dyn DragSeam,
+    DragFrameRun { size, phase, mut frame_scope }: DragFrameRun,
+    hooks: &mut DragFrameHooks<'_>,
 ) -> Result<DragFrameOutcome, String> {
     let mut profile = FrameProfile::default();
     profile.mark_entry();
@@ -195,8 +231,13 @@ fn run_drag_frame_inner<S: DragSeam>(
         (slot_idx, slot_release)
     };
 
+    // Sync/detach the Win32 layered help tooltip slice after `clock_advance` and before upload so
+    // drag-resize frames match the normal draw path and never double-paint the tooltip.
+    (hooks.post_step)(consumers.app.rt_mut());
+
     {
         let _up = StageGuard::enter(FrameStage::Upload);
+        crate::frame::encoded::begin_sampled_surfaces(&consumers.frame_reports, renderer);
         let rt = consumers.app.rt_mut();
         prepare_gpu_resources_with(renderer, gpu, rt, size, true, |renderer, _rt| {
             renderer.set_punched_surfaces(Vec::new());
@@ -252,7 +293,7 @@ fn run_drag_frame_inner<S: DragSeam>(
         drag.signal_after_d3d12(&gpu.queue)?
     };
     profile.mark_submitted();
-    let encoded = consumers.frame_reports.stamp();
+    let encoded = crate::frame::encoded::stamp_encoded(&mut consumers.frame_reports, renderer);
     let is_begin = phase == DragFramePhase::Begin;
     if is_begin {
         // Suppress `WM_ERASEBKGND` before the first `BeginPaint` runs on standard-frame windows;
@@ -261,7 +302,8 @@ fn run_drag_frame_inner<S: DragSeam>(
     }
     let release_value = {
         let _present = StageGuard::enter(FrameStage::Present);
-        pre_present();
+        let _present_wd = crate::watchdog::enter_present();
+        (hooks.pre_present)();
         seam.present_shared(drag, target, size, ready_value, is_begin)?
     };
     let present_returned = consumers.frame_reports.stamp();
@@ -277,7 +319,7 @@ fn run_drag_frame_inner<S: DragSeam>(
     rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
 
     let submitted = crate::time::now();
-    crate::window::frame_presented();
+    crate::window::frame_presented_for(consumers.app.rt().text.async_fallbacks_unresolved());
     crate::render::gpu_events::presented();
     renderer.warm_effects(&gpu.device);
     #[cfg(feature = "frame-profile")]
@@ -333,7 +375,8 @@ fn run_drag_frame_inner<S: DragSeam>(
         )
         .with_damage(damage_snap)
         .with_paint_keep(Some(rt.fast_path_paint_keep_snapshot()))
-        .with_pose(Some(rt.fast_path_pose_snapshot()));
+        .with_pose(Some(rt.fast_path_pose_snapshot()))
+        .with_spatial(Some(renderer.fast_path_spatial_snapshot(rt.spatial_nodes().len())));
         consumers.frame_reports.deliver_fast_paths(&snapshot);
     }
     let _ = consumers.frame_reports.drawn_with_present(
@@ -443,17 +486,20 @@ impl Host {
         l.backoff_step(BackoffEvent::Lapsed);
         l.backoff_step(BackoffEvent::Presented);
 
+        let minimized = l.minimized();
+        let window = l.window.clone();
         let mut swap_chain = l.native.resize_sync.take_swap_chain();
         let mut dcomp_detached = l.native.resize_sync.dcomp_detached;
         let mut sync = std::mem::take(&mut l.native.resize_sync);
         let mut damage = std::mem::take(&mut l.damage);
+        let mut tooltip_restored = false;
+        let tooltip = &mut l.native.tooltip;
         let mut seam = Win32DragSeam {
             hwnd,
             handover: l.native.mode.handover(),
             swap_chain: &mut swap_chain,
             dcomp_detached: &mut dcomp_detached,
         };
-        let window = l.window.clone();
         let result = {
             let mut consumers = DragFrameConsumers {
                 app: &mut *self.app,
@@ -480,15 +526,19 @@ impl Host {
                 base_format,
                 damage_snapshot: self.gpu_telemetry.as_deref_mut().map(|t| t.damage_mut()),
             };
-            run_drag_frame(
+            run_drag_frame_with_post_step(
                 &mut sync,
                 gpu,
                 renderer,
                 &mut consumers,
                 &mut seam,
-                size,
-                phase,
-                || window.pre_present_notify(),
+                (size, phase),
+                &mut DragFrameHooks {
+                    pre_present: &mut || window.pre_present_notify(),
+                    post_step: &mut |rt| {
+                        tooltip_restored = sync_win32_help_tooltip(tooltip, &window, minimized, rt);
+                    },
+                },
             )
         };
         sync.put_swap_chain(swap_chain);
@@ -503,7 +553,9 @@ impl Host {
                 .color_scheme
                 .effective_for_window(crate::window::app_color_scheme()),
         };
-        sync_platform_core(
+        // Tooltip routing already ran once before upload/present (in `post_step`); do not retry
+        // it post-present or a failed popup that rendered inline could appear alongside the inline copy.
+        sync_platform_core_without_tooltip(
             l,
             self.app.rt_mut(),
             &mut self.secure_input,
@@ -512,6 +564,9 @@ impl Host {
             &self.clipboard,
             menu_scheme,
         );
+        if tooltip_restored && result.is_err() {
+            l.request_redraw();
+        }
 
         let outcome = result?;
         if outcome.trace_finished {

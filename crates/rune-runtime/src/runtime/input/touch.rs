@@ -20,6 +20,7 @@ use super::touch_machine::{
 #[doc(hidden)] pub mod hold;
 #[doc(hidden)] pub mod press_delay;
 #[doc(hidden)] pub mod raw;
+mod two_finger;
 #[cfg(any(test, feature = "test-helpers"))]
 use hold::{HOST_HOLD_FALLBACK, compensated_hold_due, hold_duration};
 use hold::{LONG_PRESS, sanitize_long_press};
@@ -195,9 +196,9 @@ impl RuntimeCore {
         if phase != TouchPhase::Cancelled { self.sync_primary_pointer(pointer); }
         if self.enqueue_raw_touch(id, phase, x, y, time, pointer) { return; }
         match phase {
-            TouchPhase::Started => self.touch_down(app, id, x, y, time),
-            TouchPhase::Moved => self.touch_move(app, id, x, y, time),
-            TouchPhase::Ended | TouchPhase::Cancelled => self.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled),
+            TouchPhase::Started => self.observe_pointer_down(x, y, true, Some(id), |rt| rt.touch_down(app, id, x, y, time)),
+            TouchPhase::Moved => self.observe_pointer_touch_move(x, y, |rt| rt.touch_move(app, id, x, y, time)),
+            TouchPhase::Ended | TouchPhase::Cancelled => self.observe_pointer_up(x, y, true, Some(id), phase == TouchPhase::Cancelled, |rt| rt.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled)),
         }
     }
 
@@ -358,13 +359,13 @@ impl RuntimeCore {
         let mut at = self.chain_start(mid.0, mid.1);
         while let Some(i) = at {
             if self.subtree_exiting(i) || !self.allowed(i) { break; }
-            if let Some(g) = self.tree.nodes[i].handlers.gestures.as_deref() {
+            if let Some(g) = self.tree.node(i).handlers.gestures.as_deref() {
                 targets.wheel |= g.wheel.is_some();
                 targets.magnify |= g.magnify.is_some();
                 targets.rotate |= g.rotate.is_some();
                 if targets.wheel && targets.magnify && targets.rotate { break; }
             }
-            at = self.tree.nodes[i].parent();
+            at = self.tree.node(i).parent();
         }
         targets
     }
@@ -445,18 +446,9 @@ impl RuntimeCore {
                 TouchEffect::EndHoldSelectionDrag { pos: (x, y), cancelled } => {
                     self.end_hold_selection_drag(app, x, y, cancelled);
                 }
-                TouchEffect::EmitTouchWheel { dx, dy, mid, hit, phase, cancelled } => {
-                    self.touch_wheel_event_at(
-                        crate::WheelEvent::new(dx, dy).at(mid.0, mid.1).phase(phase).cancelled(cancelled).precise(true).touch(true),
-                        hit,
-                    );
-                }
-                TouchEffect::EmitMagnify { delta, mid, hit, phase, cancelled } => {
-                    self.magnify_event_at(crate::MagnifyEvent::new(delta).at(mid.0, mid.1).phase(phase).cancelled(cancelled), hit);
-                }
-                TouchEffect::EmitRotate { degrees, mid, hit, phase, cancelled } => {
-                    self.rotate_event_at(crate::RotateEvent::new(degrees).at(mid.0, mid.1).phase(phase).cancelled(cancelled), hit);
-                }
+                TouchEffect::EmitTouchWheel { .. }
+                | TouchEffect::EmitMagnify { .. }
+                | TouchEffect::EmitRotate { .. } => self.emit_two_finger_effect(effect),
             }
         }
     }
@@ -592,6 +584,7 @@ impl RuntimeCore {
                     SlopResolution { press_drags, drag_axis, across, claim, select_drag: false }
                 })
             };
+            rt.flush_two_finger_before_move(id, time);
             let effects = step_touch(&mut rt.pointer.touch.state, TouchInput::Move { id, pos: (x, y), time, slop });
             if rt.pointer.touch.active_edge.is_none()
                 && rt.pointer.touch.state.single().is_some_and(|f| matches!(f.mode, Mode::Edge { .. }))
@@ -617,6 +610,7 @@ impl RuntimeCore {
                 }
                 rt.finish_touch_keyboard_dismiss(cancelled);
             }
+            rt.flush_two_finger_before_end(id, (x, y), time, cancelled);
             rt.dispatch_touch(app, TouchInput::End { id, pos: (x, y), time, cancelled });
             if !rt.pointer.touch.state.is_active() {
                 rt.pointer.touch.down_telemetry = None;
@@ -710,7 +704,7 @@ impl RuntimeCore {
         focus::ancestor_indices(&self.tree.nodes, Some(ti))
             .take_while(|&p| p != caught_idx)
             .any(|p| {
-                let n = &self.tree.nodes[p];
+                let n = self.tree.node(p);
                 let h = &*n.handlers;
                 let has_payload = h.app_drag.as_ref().is_some_and(|s| s.payload.is_some());
                 let has_drag = !self.drags_out(n) && h.on_drag.is_some();
@@ -721,7 +715,7 @@ impl RuntimeCore {
     /// Returns the held drag/payload source's handlers and whether it is an in-app payload source
     /// (`true`) vs a direct `on_drag` source (`false`).
     fn press_drag_source(&self) -> Option<(&crate::el::Handlers, bool)> {
-        let n = &self.tree.nodes[self.live_index(self.pointer.press.path()?)?];
+        let n = self.tree.node(self.live_index(self.pointer.press.path()?)?);
         let h = &*n.handlers;
         if h.app_drag.as_ref().is_some_and(|s| s.payload.is_some()) { return Some((h, true)); }
         (!self.drags_out(n) && h.on_drag.is_some()).then_some((h, false))
@@ -758,7 +752,7 @@ impl RuntimeCore {
         if target.and_then(|t| self.textbox_input(t)).is_none() { self.edit.clear_input_click(); }
         self.press_selection(target, x, y);
         if target.is_some_and(|t| {
-            let h = &self.tree.nodes[t].handlers;
+            let h = &self.tree.node(t).handlers;
             h.on_drag.is_some() || h.drag_out.is_some() || h.app_drag.is_some()
         }) {
             self.select_step(selectable::phase::Event::Release);

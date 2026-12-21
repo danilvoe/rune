@@ -28,6 +28,10 @@ mod raster;
 mod raster_web;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod sandbox;
+// Generated file also holds `GUEST_SOURCE_SHA256` checked only by `wasm_hash_tests`.
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+#[allow(dead_code)]
+mod wasm_hash;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 mod web_assets;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -372,7 +376,7 @@ impl Drop for Client {
 
 type PendingMath = Vec<(MathSrcKey, u64)>;
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Scoped synchronous build stack popped on `Drop` by `CollectGuard`; never persists past `collect`.
     static COLLECTING: std::cell::RefCell<Vec<PendingMath>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -418,7 +422,7 @@ pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
     let guard = CollectGuard::push();
     let out = f();
     let mut waiting = guard.finish();
-    waiting.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut waiting, |a, b| a < b);
     waiting.dedup_by(|a, b| a.0 == b.0);
     COLLECTING.with_borrow_mut(|stack| {
         if let Some(outer) = stack.last_mut() {
@@ -789,7 +793,7 @@ pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn eval_wire_for_proof(source: &str) -> Option<Vec<u8>> {
-    thread_local! {
+    rune_core::tls::thread_local! {
         // Reusable Wasmi sandbox for external proof/fuzz harnesses; never called from UI views.
         static PROOF_SB: std::cell::RefCell<Option<sandbox::Sandbox>> = const { std::cell::RefCell::new(None) };
     }

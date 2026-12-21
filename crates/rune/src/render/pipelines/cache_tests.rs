@@ -163,6 +163,7 @@ fn builtin_passes_share_pipelines_and_shaders_on_same_device() {
         },
     ];
     let _ = render_one(&gpu, &mut r1, &target, &scene);
+    r1.wait_pinned();
 
     // Trigger LayerBlur, AlphaSurface, CsdCorners, and BackdropBlur directly too.
     let lb1 = layer_blur::Pipeline::new(&gpu.device, r1.layer_format());
@@ -239,6 +240,7 @@ fn damage_blit_and_clear_pipelines_are_cached_per_device() {
         r1.submit(&gpu.queue, enc);
     }
 
+    r1.wait_pinned();
     let cache = for_device(&gpu.device).expect("live cache");
     assert!(cache.get_damage_blit(OFFSCREEN_FORMAT).is_some(), "damage blit pipeline cached");
     assert!(cache.get_damage_clear(OFFSCREEN_FORMAT).is_some(), "damage clear pipeline cached");
@@ -615,7 +617,7 @@ fn trim_unused_keeps_shader_modules_warm_while_give_back_releases_them() {
 
     // Active periodic soft trim (30 s sustained drawing) MUST keep ShaderModules and DX12
     // shader_cache warm so active frames never stall on synchronous recompilation.
-    let mut resident = std::collections::HashMap::new();
+    let mut resident = Default::default();
     r1.trim_unused(&mut resident, &crate::pixels::ImageAtlas::default());
     assert!(r1.shader.is_some(), "active trim_unused must keep Renderer::shader warm");
     assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
@@ -672,7 +674,7 @@ fn vulkan_disk_cache_releases_on_rest_respects_borrows_and_pins_external_clones(
 
     let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     r.wait_pinned();
-    let mut resident = std::collections::HashMap::new();
+    let mut resident = Default::default();
 
     // Active periodic trim_unused must NOT release the persistent PipelineCache handle.
     r.trim_unused(&mut resident, &crate::pixels::ImageAtlas::default());

@@ -199,6 +199,8 @@ use presentation::FitHold;
     open_with_pending: crate::open_path::OpenWithPending,
     /// Pending headless trash requests and in-flight trash callbacks (`Tx::trash_paths`).
     #[doc(hidden)] pub trash: crate::open_path::TrashQueue,
+    /// Local paths handlers asked to preview in Quick Look (`Runtime::take_quick_look_requests`).
+    quick_look_requests: Vec<std::path::PathBuf>,
     /// System Look Up requests queued by `Tx::look_up` (`Runtime::take_look_up_requests`).
     look_up_requests: Vec<crate::LookUpRequest>,
     /// Schemes `AppHandle::register_url_scheme` / `claim_url_scheme` asked to claim in headless runs (`Runtime::take_url_scheme_requests`).
@@ -250,7 +252,7 @@ use presentation::FitHold;
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::network_status`.
     #[doc(hidden)] pub network_status_read: bool,
     /// Live platform status of per-window system shortcut inhibition (`Cx::shortcuts_inhibit_status`).
-    #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>,
+    #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, #[doc(hidden)] pub blur_policy: crate::BlurPolicy, #[doc(hidden)] pub blur_allowed: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub blur_allowed_read: bool,
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::shortcuts_inhibit_status`.
     #[doc(hidden)] pub shortcuts_inhibit_status_read: bool,
     /// Whether an `App::on_network_change` hook is installed (gates lazy desktop watcher).
@@ -324,7 +326,7 @@ use presentation::FitHold;
     #[doc(hidden)] pub a11y_revision: u64,
     /// Whether the OS currently reports an active screen reader (defaults to `false` in
     /// `Runtime::new` so headless tests stay deterministic).
-    #[doc(hidden)] pub system_screen_reader: bool,
+    #[doc(hidden)] pub system_screen_reader: bool, #[doc(hidden)] pub system_screen_reader_cell: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub system_screen_reader_read: bool, #[doc(hidden)] pub a11y_expand_static_text_runs: bool,
     /// Covered-window screen-reader refresh pacer (`semantic::hooks::covered`).
     #[doc(hidden)] pub covered_a11y: semantic::hooks::covered::State,
     /// `CommitState::commits` snapshot when `covered_a11y` was armed; any intervening commit
@@ -352,9 +354,9 @@ use presentation::FitHold;
     /// (`Runtime::set_keyboard_inset`), kept separate from `safe_area` so edge-drag bands stay
     /// bound to hardware bars and cutouts.
     #[doc(hidden)] pub keyboard_inset: cx::keyboard_inset::KeyboardInsetTracker,
-    /// Latched `true` once the view reads `Cx::keyboard_inset` or `Cx::visible_viewport`, so the
-    /// web shell suppresses whole-canvas `keyboardShift` when the app handles keyboard layout itself.
-    #[doc(hidden)] pub keyboard_inset_read: Rc<std::cell::Cell<bool>>,
+    /// Whether the last committed view (or a reused memo/region) read `Cx::keyboard_inset`,
+    /// `Cx::keyboard_inset_target`, or `Cx::visible_viewport`, signalling `KeyboardShift::Auto`.
+    #[doc(hidden)] pub keyboard_inset_read: bool,
     /// Host-supplied foldable display features (`Runtime::set_display_features`); `None` falls
     /// back to `RUNE_DISPLAY_FEATURES` on desktop native targets or `&[]` elsewhere.
     #[doc(hidden)] pub display_features: Option<Rc<[crate::DisplayFeature]>>,
@@ -371,8 +373,10 @@ use presentation::FitHold;
     /// Latest cross-window activation request queued via [`Tx::focus_window`] with its monotonic
     /// call order so requests across windows resolve last-call-wins.
     #[doc(hidden)] pub pending_focus_window: Option<(std::num::NonZeroU64, String)>,
+    app_hide: fit::AppHideSlot,
     /// RAII lease arming thread-local foreground capture while a standalone/headless runtime lives.
     #[doc(hidden)] pub foreground_lease: crate::platform::foreground::HeadlessForegroundLease,
+    #[doc(hidden)] pub pointer_obs: Option<Box<crate::runtime::input::pointer::observe::PointerObservability>>,
 }
 
 impl HostState {
@@ -474,6 +478,7 @@ impl HostState {
             open_with_requests: Vec::new(),
             open_with_pending: Default::default(),
             trash: Default::default(),
+            quick_look_requests: Vec::new(),
             look_up_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
             url_scheme_restore_requests: Vec::new(),
@@ -497,7 +502,7 @@ impl HostState {
             network_path_generation: 0,
             last_network_watch_gen: 0,
             network_status_read: false,
-            shortcuts_inhibit_status: Rc::new(std::cell::Cell::new(crate::ShortcutsInhibitStatus::Inactive)),
+            shortcuts_inhibit_status: Rc::new(std::cell::Cell::new(crate::ShortcutsInhibitStatus::Inactive)), blur_policy: crate::BlurPolicy::default(), blur_allowed: Rc::new(std::cell::Cell::new(true)), blur_allowed_read: false,
             shortcuts_inhibit_status_read: false,
             has_on_network_change: false,
             clock_generation: Rc::new(std::cell::Cell::new(0)),
@@ -531,7 +536,7 @@ impl HostState {
             haptics: Default::default(),
             a11y: None,
             a11y_revision: 0,
-            system_screen_reader: false,
+            system_screen_reader: false, system_screen_reader_cell: Rc::new(std::cell::Cell::new(false)), system_screen_reader_read: false, a11y_expand_static_text_runs: true,
             covered_a11y: semantic::hooks::covered::State::Idle,
             covered_a11y_commit: 0,
             page: None,
@@ -545,13 +550,15 @@ impl HostState {
             tablet_setting_gen: 0,
             safe_area: None,
             keyboard_inset: cx::keyboard_inset::KeyboardInsetTracker::default(),
-            keyboard_inset_read: Rc::new(std::cell::Cell::new(false)),
+            keyboard_inset_read: false,
             display_features: None,
             visual_viewport_y: None,
             viewport_state: cx::viewport::HostViewportState::default(),
             pending_shared_windows: Vec::new(),
             pending_focus_window: None,
+            app_hide: Default::default(),
             foreground_lease: crate::platform::foreground::HeadlessForegroundLease::unarmed(),
+            pointer_obs: None,
         }
     }
 
@@ -561,19 +568,6 @@ impl HostState {
         if self.pending_focus_window.as_ref().is_none_or(|(prev, _)| order >= *prev) {
             self.pending_focus_window = Some((order, key));
         }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn window_origin(&self) -> (f32, f32) {
-        self.window_origin
-    }
-
-    /// Updates the cached global screen origin; returns true when it changed.
-    #[inline]
-    #[doc(hidden)] pub fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
-        if !origin.0.is_finite() || !origin.1.is_finite() || self.window_origin == origin { return false; }
-        self.window_origin = origin;
-        true
     }
 
     /// Takes the links handlers asked to open that this runtime didn't open: all of them in a
@@ -704,6 +698,18 @@ impl HostState {
     #[inline]
     #[doc(hidden)] pub fn push_open_with_request(&mut self, request: crate::open_path::OpenWithRequest) {
         self.open_with_requests.push(request);
+    }
+
+    /// Takes the Quick Look preview requests (`Tx::quick_look_path`) that this runtime didn't
+    /// execute natively: all of them in a headless run or test, none in a window.
+    #[inline]
+    #[doc(hidden)] pub fn take_quick_look_requests(&mut self) -> Vec<std::path::PathBuf> {
+        std::mem::take(&mut self.quick_look_requests)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn push_quick_look_request(&mut self, path: std::path::PathBuf) {
+        self.quick_look_requests.push(path);
     }
 
     #[inline]
@@ -843,7 +849,7 @@ impl HostState {
         if self.gpu_adapter_info.as_deref() == info.as_deref() {
             return false;
         }
-        self.gpu_adapter_info = info;
+        self.gpu_adapter_info = info; self.sync_blur_allowed();
         self.languages_gen = self.languages_gen.wrapping_add(1);
         true
     }

@@ -51,7 +51,7 @@ const fn ext(width: u32, height: u32, depth_or_array_layers: u32) -> Extent3d {
 }
 
 fn assert_enc_no_queries(enc: &exports::CommandEncoder, label: &str) {
-    let guard = enc.enc.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = enc.slot().enc.lock().unwrap_or_else(|e| e.into_inner());
     let raw = guard.as_ref().expect("raw encoder");
     assert!(raw.uses.query_ops.is_empty(), "{label}: unexpected query_ops");
     assert!(raw.uses.query_sets.is_empty(), "{label}: unexpected query_sets");
@@ -248,7 +248,7 @@ fn live_cross_device_occlusion_rejected_and_not_retained() {
     })];
 
     let mut enc = dev_a.create_command_encoder(&CommandEncoderDescriptor::default());
-    let active_flag = Arc::clone(&enc.active_pass);
+    let active_slot = Arc::clone(enc.slot());
     assert_validation(&dev_a, "foreign occlusion_query_set rejected", || {
         let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
             color_attachments: &color,
@@ -257,7 +257,7 @@ fn live_cross_device_occlusion_rejected_and_not_retained() {
         });
         assert!(!rp.active);
         assert!(rp.occlusion_query_set.is_none());
-        assert!(!active_flag.load(Ordering::Acquire));
+        assert!(!active_slot.active_pass.load(Ordering::Acquire));
         rp.begin_occlusion_query(0);
     });
     assert_enc_no_queries(&enc, "foreign occlusion");
@@ -457,7 +457,7 @@ fn live_pass_timestamps_validated_before_recording_and_end_errors_reported() {
         assert!(!cp.active);
         assert!(cp.end_timestamp.is_none());
     });
-    assert!(!enc.active_pass.load(Ordering::Acquire));
+    assert!(!enc.slot().active_pass.load(Ordering::Acquire));
     assert_enc_no_queries(&enc, "compute pass OOB end");
 
     if let Some((dev_b, _qb)) = open_test_device() {
@@ -492,14 +492,14 @@ fn live_pass_timestamps_validated_before_recording_and_end_errors_reported() {
         rp.end_timestamp = Some((raw_ts_a.clone(), 99));
         assert_validation(&dev_a, "exports::RenderPass::drop reports invalid end timestamp", || drop(rp));
     }
-    assert!(!enc.active_pass.load(Ordering::Acquire));
+    assert!(!enc.slot().active_pass.load(Ordering::Acquire));
     {
         let mut cp = enc.begin_compute_pass(&exports::ComputePassDescriptor::default());
         assert!(cp.active);
         cp.end_timestamp = Some((raw_ts_a.clone(), 99));
         assert_validation(&dev_a, "exports::ComputePass::drop reports invalid end timestamp", || drop(cp));
     }
-    assert!(!enc.active_pass.load(Ordering::Acquire));
+    assert!(!enc.slot().active_pass.load(Ordering::Acquire));
     assert_enc_no_queries(&enc, "dropped invalid end timestamps");
     drop(enc);
 
@@ -550,7 +550,7 @@ fn live_pass_timestamps_validated_before_recording_and_end_errors_reported() {
             assert!(cp.active);
         }
     });
-    assert_eq!(ok_enc.enc.lock().unwrap_or_else(|e| e.into_inner()).as_ref().unwrap().uses.query_ops.len(), 5);
+    assert_eq!(ok_enc.slot().enc.lock().unwrap_or_else(|e| e.into_inner()).as_ref().unwrap().uses.query_ops.len(), 5);
     queue_a.submit([ok_enc.finish()]);
     dev_a.poll(PollType::wait_indefinitely()).expect("poll timestamps");
 }
@@ -720,7 +720,6 @@ fn sparse_color_blend_attachments_respect_independent_blend() {
 
 #[derive(Default)]
 struct PoolResetLog {
-    destroyed_fbs: Vec<vk::Framebuffer>,
     created_infos: Vec<(u32, vk::CommandPoolCreateFlags)>,
     destroyed_pools: Vec<vk::CommandPool>,
     freed_bufs: Vec<vk::CommandBuffer>,
@@ -735,7 +734,6 @@ fn dummy_command_pool(raw_id: u64, family_index: u32) -> super::command::VulkanC
         free: Vec::new(),
         discarded: Vec::new(),
         submitted: Vec::new(),
-        framebuffers: Vec::new(),
         pool_trim: super::pipeline::PoolTrimState::Calm,
         current_submission_commands: 0,
     }
@@ -747,7 +745,6 @@ fn reset_pool_recorded(
     next_pool: vk::VkResult<vk::CommandPool>,
 ) {
     pool.reset_after_completion_with(
-        |fb| log.borrow_mut().destroyed_fbs.push(fb),
         |info| {
             log.borrow_mut().created_infos.push((info.queue_family_index, info.flags));
             next_pool
@@ -769,25 +766,22 @@ fn command_pool_steady_state_resets_skip_trim_and_recreate() {
 
     let mut pool = dummy_command_pool(1, 0);
     let cb = vk::CommandBuffer::from_raw(10);
-    let fb = vk::Framebuffer::from_raw(20);
     let log = RefCell::new(PoolResetLog::default());
 
     for _ in 0..1_000 {
         let active = pool.free.pop().unwrap_or(cb);
         pool.submitted.push(active);
-        pool.framebuffers.push(fb);
         pool.current_submission_commands = COMMAND_SPIKE_MIN.min(16);
         reset_pool_recorded(&mut pool, &log, Ok(vk::CommandPool::from_raw(99)));
     }
 
     let log = log.borrow();
     assert_eq!(log.resets, 1_000);
-    assert_eq!(log.destroyed_fbs.len(), 1_000);
     assert!(log.trimmed_pools.is_empty(), "steady-state resets must not call vkTrimCommandPool");
     assert!(log.created_infos.is_empty() && log.destroyed_pools.is_empty() && log.freed_bufs.is_empty());
     assert_eq!(pool.raw, vk::CommandPool::from_raw(1));
     assert_eq!(pool.free, vec![cb]);
-    assert!(pool.submitted.is_empty() && pool.discarded.is_empty() && pool.framebuffers.is_empty());
+    assert!(pool.submitted.is_empty() && pool.discarded.is_empty());
     assert_eq!(pool.current_submission_commands, 0);
     assert_eq!(pool.pool_trim, PoolTrimState::Calm);
 }
@@ -933,15 +927,12 @@ fn command_pool_discard_recreates_and_destroys_old_pool_without_trimming() {
 
     let mut pool = dummy_command_pool(5, 3);
     let cb = vk::CommandBuffer::from_raw(13);
-    let fb = vk::Framebuffer::from_raw(23);
     let log = RefCell::new(PoolResetLog::default());
 
     pool.discarded.push(cb);
-    pool.framebuffers.push(fb);
     reset_pool_recorded(&mut pool, &log, Ok(vk::CommandPool::from_raw(6)));
 
     let log = log.borrow();
-    assert_eq!(log.destroyed_fbs, vec![fb]);
     assert_eq!(log.created_infos, vec![(3, vk::CommandPoolCreateFlags::TRANSIENT)]);
     assert_eq!(log.destroyed_pools, vec![vk::CommandPool::from_raw(5)]);
     assert!(log.freed_bufs.is_empty() && log.trimmed_pools.is_empty());

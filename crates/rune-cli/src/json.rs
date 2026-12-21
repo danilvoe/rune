@@ -52,20 +52,19 @@ fn normalize_entries(entries: &mut Vec<(String, Value)>) {
     if entries.windows(2).all(|w| w[0].0 < w[1].0) {
         return;
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut write = 0;
-    for read in 0..entries.len() {
-        if write > 0 && entries[write - 1].0 == entries[read].0 {
-            let val = std::mem::take(&mut entries[read].1);
-            entries[write - 1].1 = val;
+    let mut indexed: Vec<(usize, (String, Value))> = entries.drain(..).enumerate().collect();
+    rune_core::sort::small_sort_unstable_by(&mut indexed, |(ia, (ka, _)), (ib, (kb, _))| {
+        (ka, ia) < (kb, ib)
+    });
+    for (_, (key, val)) in indexed {
+        if let Some(last) = entries.last_mut()
+            && last.0 == key
+        {
+            last.1 = val;
         } else {
-            if write != read {
-                entries.swap(write, read);
-            }
-            write += 1;
+            entries.push((key, val));
         }
     }
-    entries.truncate(write);
 }
 
 /// Iteratively sorts every object's keys lexicographically and deduplicates duplicate keys with
@@ -159,54 +158,119 @@ fn values_eq(a: &Value, b: &Value) -> bool {
     true
 }
 
-/// Adapts a `Write` stream into a [`JsonSink`], latching the first I/O error.
-struct IoJsonSink<W> {
-    writer: W,
+const IO_SINK_BUF_CAP: usize = 2_048;
+
+/// Stack-buffered adapter from `&mut dyn Write` to [`JsonSink`], latching the first I/O error.
+struct IoJsonSink<'a> {
+    writer: &'a mut dyn Write,
+    buf: [u8; IO_SINK_BUF_CAP],
+    len: usize,
     error: Option<io::Error>,
 }
 
-impl<W: Write> JsonSink for IoJsonSink<W> {
-    fn push_str(&mut self, s: &str) {
-        if self.error.is_none()
-            && let Err(err) = self.writer.write_all(s.as_bytes())
-        {
+impl<'a> IoJsonSink<'a> {
+    fn new(writer: &'a mut dyn Write) -> Self {
+        Self {
+            writer,
+            buf: [0; IO_SINK_BUF_CAP],
+            len: 0,
+            error: None,
+        }
+    }
+
+    fn flush_buf(&mut self) {
+        if self.error.is_some() || self.len == 0 {
+            return;
+        }
+        let len = self.len;
+        self.len = 0;
+        if let Err(err) = self.writer.write_all(&self.buf[..len]) {
             self.error = Some(err);
         }
     }
 
-    fn push_char(&mut self, ch: char) {
-        if ch.is_ascii() {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if self.error.is_some() {
+            return;
+        }
+        if bytes.len() >= self.buf.len() {
+            self.flush_buf();
             if self.error.is_none()
-                && let Err(err) = self.writer.write_all(&[ch as u8])
+                && let Err(err) = self.writer.write_all(bytes)
             {
                 self.error = Some(err);
             }
+            return;
+        }
+        if bytes.len() > self.buf.len() - self.len {
+            self.flush_buf();
+            if self.error.is_some() {
+                return;
+            }
+        }
+        let end = self.len + bytes.len();
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+    }
+
+    fn finish_line(mut self) -> io::Result<()> {
+        self.push_bytes(b"\n");
+        self.flush_buf();
+        if let Some(err) = self.error {
+            return Err(err);
+        }
+        self.writer.flush()
+    }
+}
+
+impl JsonSink for IoJsonSink<'_> {
+    fn push_str(&mut self, s: &str) {
+        self.push_bytes(s.as_bytes());
+    }
+
+    fn push_char(&mut self, ch: char) {
+        if ch.is_ascii() {
+            if self.error.is_some() {
+                return;
+            }
+            if self.len == self.buf.len() {
+                self.flush_buf();
+                if self.error.is_some() {
+                    return;
+                }
+            }
+            self.buf[self.len] = ch as u8;
+            self.len += 1;
         } else {
             let mut buf = [0u8; 4];
-            self.push_str(ch.encode_utf8(&mut buf));
+            self.push_bytes(ch.encode_utf8(&mut buf).as_bytes());
         }
     }
 }
 
 /// Streams `value` as compact or pretty JSON followed by `'\n'`, then flushes `writer`.
-pub(crate) fn write_line<W: Write>(writer: W, value: &Value, pretty: bool) -> io::Result<()> {
-    let mut sink = IoJsonSink {
-        writer,
-        error: None,
-    };
-    let res = if pretty {
-        let mut jw = JsonWriter::pretty(&mut sink);
-        jw.value(value).and_then(|()| jw.finish())
+#[inline]
+pub(crate) fn write_line<W: Write>(mut writer: W, value: &Value, pretty: bool) -> io::Result<()> {
+    write_line_dyn(&mut writer, value, pretty)
+}
+
+#[inline(never)]
+fn write_line_dyn(writer: &mut dyn Write, value: &Value, pretty: bool) -> io::Result<()> {
+    let mut sink = IoJsonSink::new(writer);
+    let mut jw = if pretty {
+        JsonWriter::pretty(&mut sink)
     } else {
-        let mut jw = JsonWriter::compact(&mut sink);
-        jw.value(value).and_then(|()| jw.finish())
+        JsonWriter::compact(&mut sink)
     };
+    let res = jw.value(value).and_then(|()| jw.finish());
+    if res.is_err() {
+        sink.flush_buf();
+    }
     if let Some(err) = sink.error {
         return Err(err);
     }
     res.map_err(io::Error::other)?;
-    sink.writer.write_all(b"\n")?;
-    sink.writer.flush()
+    sink.finish_line()
 }
 
 /// Streams `value` as pretty JSON with a trailing newline to stdout, prefixing any failure.

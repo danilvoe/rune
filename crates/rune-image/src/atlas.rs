@@ -1,8 +1,9 @@
 //! CPU/GPU page-backed RGBA atlas (`ImageAtlas`) placing `Pixels` slots across frames.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use rune_core::{FxHashMap, FxHashSet};
 
 use crate::animated::clock::AnimClock;
 use crate::pixels::{FrameData, Pixels};
@@ -115,7 +116,7 @@ pub struct ImageAtlas {
     pub(crate) slots: Slots,
     /// When each animated image drawn here started playing, on the effective animation clock: its
     /// first draw, kept while the atlas holds it.
-    starts: HashMap<u64, AnimTrack>,
+    starts: FxHashMap<u64, AnimTrack>,
     /// Window-level pause clock gate for animated images drawn through this atlas.
     anim_clock: AnimClock,
     /// Monotonic frame counter advanced by `end_frame`, used for LRU eviction.
@@ -158,22 +159,23 @@ pub struct ImageAtlas {
     /// Pages marked `shown = true` in the last completed frame.
     pub(super) shown_pages: Vec<usize>,
     /// O(1) index from `source_id` -> mip levels of standalone/block head slots in this atlas.
-    pub(super) head_slots_by_source: HashMap<u64, Vec<usize>>,
+    pub(super) head_slots_by_source: FxHashMap<u64, Vec<usize>>,
     /// O(1) index from `source_id` -> mip levels of tail slots in this atlas.
-    pub(super) tail_slots_by_source: HashMap<u64, Vec<usize>>,
+    pub(super) tail_slots_by_source: FxHashMap<u64, Vec<usize>>,
     /// O(1) map from `(device_key, tail_page_id)` -> atlas page index for device-shared tail pages.
-    pub(super) shared_tail_pages: HashMap<(u64, u64), usize>,
+    pub(super) shared_tail_pages: FxHashMap<(u64, u64), usize>,
     /// Per-atlas cursor into `residency`'s monotonic eviction/drop event ring.
     pub(super) residency_event_cursor: u64,
     /// Disjoint index of live unmanaged (`Pixels` / non-head / non-tail) slots so budgeted
     /// `end_frame` never scans budgeted slots even when unmanaged shelf images coexist (#6505).
-    pub(super) unmanaged_slots: HashSet<crate::slots::SlotKey>,
+    pub(super) unmanaged_slots: FxHashSet<crate::slots::SlotKey>,
     /// Disjoint index of active unmanaged page indices.
-    pub(super) unmanaged_pages: HashSet<usize>,
+    pub(super) unmanaged_pages: FxHashSet<usize>,
     /// Whether fallback per-atlas tail pages or unmanaged pages changed since last `sync_budget_pages`.
     pub(super) budget_pages_dirty: bool,
     /// True after non-budgeted mutations skip budget-only indices; triggers one rebuild on reactivation.
     pub(super) budget_indices_dirty: bool,
+    budget_scratch: dirty::BudgetPlanScratch,
     /// Rust-heap gauge lease feeding `rune.image.caches` for CPU slot/page tables.
     gauge: procwatch::Lease,
     /// Frames copied in so far, used by the idle meter and tooltip overlay redraws to detect new
@@ -268,7 +270,7 @@ impl ImageAtlas {
             debug_assert!(false, "ImageAtlas::place_at_filtered called without mark_image()");
             return None;
         }
-        self.place_at_inner(pixels, drawn, now, filter, |_| {}).map(|(p, next, _)| (p, next))
+        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {}).map(|(p, next, _)| (p, next))
     }
 
     /// [`Self::place_at_filtered`] also returning a [`Held`] token for still images (`None` for
@@ -279,7 +281,7 @@ impl ImageAtlas {
             debug_assert!(false, "ImageAtlas::place_at_filtered_held called without mark_image()");
             return None;
         }
-        self.place_at_inner(pixels, drawn, now, filter, |_| {})
+        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {})
     }
 
     #[cfg(test)]
@@ -288,9 +290,9 @@ impl ImageAtlas {
         pixels: &Pixels,
         drawn: [f32; 2],
         now: Option<f64>,
-        on_copy_row: impl FnMut(usize),
+        mut on_copy_row: impl FnMut(usize),
     ) -> Option<(Placed, Option<f64>)> {
-        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, on_copy_row).map(|(p, next, _)| (p, next))
+        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, &mut on_copy_row).map(|(p, next, _)| (p, next))
     }
 
     #[inline(never)] fn place_at_inner(
@@ -299,7 +301,7 @@ impl ImageAtlas {
         drawn: [f32; 2],
         now: Option<f64>,
         filter: ImageFilter,
-        mut on_copy_row: impl FnMut(usize),
+        on_copy_row: &mut dyn FnMut(usize),
     ) -> Option<(Placed, Option<f64>, Option<Held>)> {
         let limit = max_side();
         let existing_slot = if let Some(slot) = self.slots.get_mut(&(pixels.id, 0)) {
@@ -725,9 +727,9 @@ impl ImageAtlas {
                     MipSource::Raw(rgba) => rgba,
                 };
                 if let Some(rects) = partial {
-                    for r in rects { page.copy_subrect_cpu(slot_rect, r, bytes, &mut on_copy_row); }
+                    for r in rects { page.copy_subrect_cpu(slot_rect, r, bytes, &mut *on_copy_row); }
                 } else {
-                    page.copy_subrect_cpu(slot_rect, [0, 0, w, h], bytes, &mut on_copy_row);
+                    page.copy_subrect_cpu(slot_rect, [0, 0, w, h], bytes, on_copy_row);
                 }
                 if let FrameData::GpuOnly { handle, decoded: Some(decoded) } = &data {
                     page.record_cpu_gpu_only_write(slot_rect, handle, decoded);

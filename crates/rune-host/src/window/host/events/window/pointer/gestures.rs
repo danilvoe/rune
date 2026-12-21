@@ -3,12 +3,19 @@ use super::{DriverBridge, Host, gesture_step, host_events};
 use super::map_mods;
 
 impl Host {
-    #[doc(hidden)] pub fn on_wheel(&mut self, delta: winit::event::MouseScrollDelta, phase: winit::event::TouchPhase) {
+    #[doc(hidden)] pub fn on_wheel(
+        &mut self,
+        delta: winit::event::MouseScrollDelta,
+        phase: winit::event::TouchPhase,
+        source: winit::event::MouseScrollSource,
+    ) {
         #[cfg(target_os = "macos")]
         if self.has_metal_pose_lease_or_undrained() || self.app.rt().has_pending_present_confirmations() {
             self.drain_frame_presented();
         }
         let Some(l) = self.win.as_mut() else { return };
+        #[cfg(target_os = "macos")]
+        let wheel_now = crate::time::now();
         #[cfg(target_os = "macos")]
         {
             self.app.rt_mut().set_host_trackpad_momentum(true);
@@ -16,7 +23,7 @@ impl Host {
                 && let Some(pacing) = &mut l.native.pacing
             {
                 let active = matches!(phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved);
-                pacing.note_precise_scroll(crate::time::now(), active);
+                pacing.note_precise_scroll(wheel_now, active);
             }
         }
         let app = &mut *self.app;
@@ -30,7 +37,25 @@ impl Host {
                 crate::GesturePhase::Moved => return,
             }
         } else {
-            host_events::wheel_step(app.rt_mut(), delta, phase, cancelled, scale, self.mods);
+            host_events::wheel_step_with_source(app.rt_mut(), delta, source, phase, cancelled, scale, self.mods);
+        }
+        #[cfg(target_os = "windows")]
+        if l.native.tooltip.is_initialized() && !app.rt().has_visible_help() {
+            l.native.tooltip.hide();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(pacing) = &mut l.native.pacing {
+            use crate::platform::display_link_machine::{UnphasedScrollAction, classify_unphased_scroll};
+            let (is_pixel, dx, dy) = match delta {
+                winit::event::MouseScrollDelta::PixelDelta(p) => (true, p.x, p.y),
+                winit::event::MouseScrollDelta::LineDelta(x, y) => (false, f64::from(x), f64::from(y)),
+            };
+            let boundary = matches!(phase, crate::GesturePhase::Began | crate::GesturePhase::Ended);
+            match classify_unphased_scroll(is_pixel, dx, dy, boundary, app.rt().wheel_gesture_active()) {
+                UnphasedScrollAction::Hold => pacing.note_unphased_precise_scroll(wheel_now),
+                UnphasedScrollAction::Clear => pacing.clear_unphased_precise_scroll(),
+                UnphasedScrollAction::Ignore => {}
+            }
         }
         l.request_redraw();
         let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
@@ -122,6 +147,11 @@ impl Host {
             crate::marks::first_input("touchpad");
             self.sighted();
             if let Some(l) = self.win.as_mut() {
+                let mut pace = l.native.settle_pace.get();
+                if pace.unchanged_cooldown_until.is_some() {
+                    pace.clear_unchanged_cooldown();
+                    l.native.settle_pace.set(pace);
+                }
                 l.timer_frame.no_longer_quiet();
                 if steps.iter().all(|s| matches!(s, crate::platform::win32::direct_manipulation::GestureStep::Wheel { .. })) {
                     l.loop_frame.touched_wheel();
@@ -131,6 +161,12 @@ impl Host {
             }
             if self.dispatch_dm_steps(steps, scale) {
                 self.reset_frame_hold();
+            }
+            if let Some(l) = self.win.as_mut()
+                && l.native.tooltip.is_initialized()
+                && !self.app.rt().has_visible_help()
+            {
+                l.native.tooltip.hide();
             }
         }
         keep_polling

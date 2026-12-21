@@ -7,12 +7,13 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 
 use rune_font::{Direction, FontRef, Language as FontLanguage, ShapePlan, ShaperData, ShaperInstance};
+use rune_unicode::Script as UnicodeScript;
 
 use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{Language, Script, Synthesis};
 
 use super::super::analyze::Analysis;
-use super::super::ascii_table::{MAX_CONTEXT_PAD, scan_plain_ascii};
+use super::super::ascii_table::{MAX_CONTEXT_PAD, decode_punct_at, scan_plain_ascii};
 use super::super::incremental::VerifiedFace;
 use super::super::shaped::{ShapedParagraphBuilder, snap_sorted_offsets};
 use super::super::spans::{FlattenedSpans, FlattenedStyles, SpanInput};
@@ -20,8 +21,8 @@ use super::super::unicode::{
     is_cjk_common_char, is_cjk_script, is_neutral_script, script_to_iso15924, script_to_opentype,
 };
 use super::super::{BidiLevel, InlineBox};
-use super::cache::{DataKey, InstanceKeyRef, PlanKeyRef};
-use super::{AsciiTableState, Shaper, build_shaper_features, variations_iter};
+use super::cache::{DataKey, InstanceKeyRef, NormalizedCoords, PlanKeyRef};
+use super::{AsciiTableState, Shaper, build_shaper_features};
 
 /// Policy governing face admission and contextual-face `AsciiShapeTable` certification during
 /// windowed Stage-1 shaping.
@@ -57,16 +58,192 @@ pub(crate) fn take_old_certify_scan_bytes() -> usize {
     OLD_CERTIFY_SCAN_BYTES.with(|c| c.replace(0))
 }
 
+const MAX_WINDOW_BUILDER_VEC_CAP: usize = 4_096;
+
+#[inline]
+fn reset_window_vec<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > MAX_WINDOW_BUILDER_VEC_CAP {
+        v.shrink_to(MAX_WINDOW_BUILDER_VEC_CAP);
+    }
+}
+
+#[inline]
+fn vec_heap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+fn reset_window_builder(
+    builder: &mut ShapedParagraphBuilder,
+    text_len: u32,
+    base_level: BidiLevel,
+    quantize: bool,
+) {
+    let ShapedParagraphBuilder {
+        text_len: dst_text_len,
+        base_level: dst_base_level,
+        quantize: dst_quantize,
+        has_notdef,
+        runs,
+        run_style_indices,
+        clusters,
+        glyphs,
+        faces,
+        font_metrics,
+        normalized_coords,
+        span_metrics,
+        span_flags,
+        style_span_ids,
+        cluster_style_indices,
+        has_multi_span_cluster,
+        expected_clusters,
+        ligature_advances,
+        large_cluster_byte_lens,
+        large_cluster_glyph_lens,
+        large_run_coords,
+        para_base_levels,
+        l1_resettable_clusters,
+        isolate_events,
+    } = builder;
+    *dst_text_len = text_len;
+    *dst_base_level = base_level;
+    *dst_quantize = quantize;
+    *has_notdef = false;
+    *has_multi_span_cluster = false;
+    *expected_clusters = 0;
+    reset_window_vec(runs);
+    reset_window_vec(run_style_indices);
+    reset_window_vec(clusters);
+    reset_window_vec(glyphs);
+    reset_window_vec(faces);
+    reset_window_vec(font_metrics);
+    reset_window_vec(normalized_coords);
+    reset_window_vec(span_metrics);
+    reset_window_vec(span_flags);
+    reset_window_vec(style_span_ids);
+    reset_window_vec(cluster_style_indices);
+    reset_window_vec(ligature_advances);
+    reset_window_vec(large_cluster_byte_lens);
+    reset_window_vec(large_cluster_glyph_lens);
+    reset_window_vec(large_run_coords);
+    reset_window_vec(para_base_levels);
+    reset_window_vec(l1_resettable_clusters);
+    reset_window_vec(isolate_events);
+}
+
 impl Shaper {
+    /// Heap bytes retained by the pooled incremental [`ShapedParagraphBuilder`] (box + 18 `Vec`
+    /// capacities, excluding shared `FontBlob` bytes).
+    pub(crate) fn window_builder_retained_bytes(&self) -> usize {
+        let Some(b) = self.window_builder.as_deref() else {
+            return 0;
+        };
+        let ShapedParagraphBuilder {
+            text_len: _,
+            base_level: _,
+            quantize: _,
+            has_notdef: _,
+            runs,
+            run_style_indices,
+            clusters,
+            glyphs,
+            faces,
+            font_metrics,
+            normalized_coords,
+            span_metrics,
+            span_flags,
+            style_span_ids,
+            cluster_style_indices,
+            has_multi_span_cluster: _,
+            expected_clusters: _,
+            ligature_advances,
+            large_cluster_byte_lens,
+            large_cluster_glyph_lens,
+            large_run_coords,
+            para_base_levels,
+            l1_resettable_clusters,
+            isolate_events,
+        } = b;
+        std::mem::size_of::<ShapedParagraphBuilder>()
+            + vec_heap_bytes(runs)
+            + vec_heap_bytes(run_style_indices)
+            + vec_heap_bytes(clusters)
+            + vec_heap_bytes(glyphs)
+            + vec_heap_bytes(faces)
+            + vec_heap_bytes(font_metrics)
+            + vec_heap_bytes(normalized_coords)
+            + vec_heap_bytes(span_metrics)
+            + vec_heap_bytes(span_flags)
+            + vec_heap_bytes(style_span_ids)
+            + vec_heap_bytes(cluster_style_indices)
+            + vec_heap_bytes(ligature_advances)
+            + vec_heap_bytes(large_cluster_byte_lens)
+            + vec_heap_bytes(large_cluster_glyph_lens)
+            + vec_heap_bytes(large_run_coords)
+            + vec_heap_bytes(para_base_levels)
+            + vec_heap_bytes(l1_resettable_clusters)
+            + vec_heap_bytes(isolate_events)
+    }
+
+    /// Lazily initializes and reuses `self.window_builder` to shape `win_byte_range` of
+    /// `full_text`, returning `None` if windowed shaping must abort to a full-run pass.
+    ///
+    /// Clears all 18 backing `Vec`s in place (shrinking any past `4,096` capacity) before reuse
+    /// and on failure, always restores `self.window_builder`, and syncs retained bytes once after
+    /// restoration so `total_retained_bytes()` never observes a transient dip.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shape_window(
+        &mut self,
+        text_len: u32,
+        base_level: BidiLevel,
+        quantize: bool,
+        full_text: &str,
+        win_byte_range: Range<usize>,
+        analysis: &Analysis,
+        default_span: &SpanInput<'_>,
+        collection: &FontCollection,
+        verified_faces: Option<&[VerifiedFace]>,
+        require_ascii_table: bool,
+    ) -> Option<&ShapedParagraphBuilder> {
+        let mut builder = match self.window_builder.take() {
+            Some(mut b) => {
+                reset_window_builder(&mut b, text_len, base_level, quantize);
+                b
+            }
+            None => Box::new(ShapedParagraphBuilder::new(text_len, base_level, quantize)),
+        };
+        let (ok, grew) = self.shape_window_into(
+            full_text,
+            win_byte_range,
+            analysis,
+            default_span,
+            collection,
+            verified_faces,
+            require_ascii_table,
+            &mut builder,
+        );
+        if !ok {
+            reset_window_builder(&mut builder, text_len, base_level, quantize);
+        }
+        self.window_builder = Some(builder);
+        let _ = grew;
+        self.sync_retained_bytes();
+        if !ok {
+            return None;
+        }
+        self.window_builder.as_deref()
+    }
+
     /// Shapes only `win_byte_range` of `full_text` into `builder` using true pre/post context
     /// from `full_text` and exact `whole_text = (0..full_text.len())` without touching
     /// `SegmentedAsciiScratch`.
     ///
-    /// Returns `false` (aborting to full-run shaping) if an unseen face outside `verified_faces`
-    /// is selected, or if a face is contextual (`!window_safe`) and cannot be shaped strictly via
-    /// `AsciiShapeTable::can_shape` without falling through to `rune-font`.
+    /// Returns `(ok, grew)` — `ok == false` (aborting to full-run shaping) if an unseen face
+    /// outside `verified_faces` is selected, or if a face is contextual (`!window_safe`) and
+    /// cannot be shaped strictly via `AsciiShapeTable::can_shape` without falling through to
+    /// `rune-font`. The caller restores `self.window_builder` and syncs retained bytes.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn shape_window_into(
+    fn shape_window_into(
         &mut self,
         full_text: &str,
         win_byte_range: Range<usize>,
@@ -76,11 +253,12 @@ impl Shaper {
         verified_faces: Option<&[VerifiedFace]>,
         require_ascii_table: bool,
         builder: &mut ShapedParagraphBuilder,
-    ) -> bool {
+    ) -> (bool, bool) {
         if win_byte_range.is_empty() {
-            return true;
+            return (true, false);
         }
         self.face_buckets.begin_shape();
+        let identity = collection.cache_identity();
         let flattened = FlattenedSpans {
             styles: FlattenedStyles::Single([default_span.clone()]),
             runs: &[],
@@ -108,12 +286,9 @@ impl Shaper {
                 analysis,
                 &flattened,
                 style,
-                seg.style_index,
-                seg.byte_range.clone(),
-                seg.char_range.clone(),
-                seg.script,
-                seg.bidi_level,
+                seg,
                 collection,
+                identity,
                 builder,
                 &mut grew,
                 false,
@@ -125,10 +300,7 @@ impl Shaper {
         }
         self.segments_scratch = segments;
         self.box_splits_scratch = box_splits;
-        if grew || self.retained_bytes() != self.last_reported_bytes {
-            self.sync_retained_bytes();
-        }
-        ok
+        (ok, grew)
     }
 
     /// Returns `true` iff `self.ascii_fast_path` is enabled and the cached (or newly built)
@@ -168,12 +340,12 @@ impl Shaper {
         };
         build_shaper_features(style, blob_data, face_index, &mut self.features_scratch);
         let script = Script::from_bytes(*b"Latn");
-        let inst_key = InstanceKeyRef {
-            blob_id,
-            index: face_index,
-            synth: synthesis.variation_settings(),
-            vars: style.variations,
-        };
+        let synth = synthesis.variation_settings();
+        let font_ref = (!synth.is_empty() || !style.variations.is_empty())
+            .then(|| FontRef::from_index(blob_data, face_index).ok())
+            .flatten();
+        let norm_coords = NormalizedCoords::resolve(font_ref.as_ref(), synth, style.variations);
+        let inst_key = InstanceKeyRef { blob_id, index: face_index, coords: norm_coords.as_slice() };
         let plan_key = PlanKeyRef {
             instance: inst_key,
             dir: 0,
@@ -183,7 +355,7 @@ impl Shaper {
         };
         if let Some(state) = self.ascii_cache.get_mut(plan_key) {
             return match state {
-                AsciiTableState::Ready(table) => {
+                AsciiTableState::Ready(table, _) => {
                     let table_id = table.id();
                     if narrowed && old_certified.is_some() && table_id == old_certified {
                         debug_assert!(
@@ -214,7 +386,8 @@ impl Shaper {
         let Some(old_mask) = scan_plain_ascii(old_bytes) else {
             return AsciiCert::Rejected;
         };
-        let Ok(font_ref) = FontRef::from_index(blob_data, face_index) else {
+        let Some(font_ref) = font_ref.or_else(|| FontRef::from_index(blob_data, face_index).ok())
+        else {
             return AsciiCert::Rejected;
         };
         let hb_script = script_to_opentype(script);
@@ -224,7 +397,7 @@ impl Shaper {
             || ShaperData::new(&font_ref),
         );
         let (instance, _) = self.instance_cache.get_or_insert_with(inst_key, || {
-            ShaperInstance::from_variations(&font_ref, variations_iter(synthesis, style.variations))
+            ShaperInstance::from_coords(&font_ref, inst_key.coords)
         });
         let harf_shaper = shaper_data.shaper(&font_ref).instance(Some(instance)).build();
         let Ok((plan, _)) = self.plan_cache.try_get_or_insert_with(plan_key, || {
@@ -236,21 +409,24 @@ impl Shaper {
                 &self.features_scratch,
             )
         }) else {
+            self.sync_retained_bytes();
             return AsciiCert::Rejected;
         };
         let buffer = self.buffer.take().unwrap_or_default();
-        let (built, returned) = super::super::ascii_table::AsciiShapeTable::build(
+        let (built, returned) = super::super::ascii_table::AsciiShapeTable::build_deferred(
             blob_data,
             face_index,
             &harf_shaper,
             plan,
             hb_lang.as_ref(),
             &self.features_scratch,
+            false,
+            Some((inst_key.blob_id, &mut self.face_audit_cache)),
             buffer,
         );
         self.buffer = Some(returned);
-        let certified = match built.as_deref() {
-            Some(t)
+        let certified = match built.as_ref() {
+            Some((t, _))
                 if t.can_shape(old_bytes, old_mask, true, true)
                     && t.can_shape(new_check, new_mask, true, true) =>
             {
@@ -258,10 +434,14 @@ impl Shaper {
             }
             _ => AsciiCert::Rejected,
         };
-        self.ascii_cache.insert(
+        if self.ascii_cache.insert(
             plan_key,
-            built.map_or(AsciiTableState::Ineligible, |t| AsciiTableState::Ready(std::sync::Arc::from(t))),
-        );
+            built.map_or(AsciiTableState::Ineligible, |(t, seed)| {
+                AsciiTableState::Ready(std::sync::Arc::from(t), seed)
+            }),
+        ) {
+            self.ascii_hot.clear();
+        }
         self.sync_retained_bytes();
         certified
     }
@@ -292,12 +472,28 @@ fn new_check_slice<'a>(
     }
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) struct ItemizedSegment {
     pub(super) byte_range: Range<usize>,
     pub(super) char_range: Range<usize>,
     pub(super) style_index: u32,
     pub(super) script: Script,
     pub(super) bidi_level: BidiLevel,
+    pub(super) single_style: bool,
+    pub(super) uniform_font_query: bool,
+    pub(super) all_ascii_or_ext_punct: bool,
+}
+
+#[inline(always)]
+const fn is_audited_ascii(b: u8) -> bool { matches!(b, 0x20..=0x7E | b'\r' | b'\n') }
+
+#[inline(always)]
+fn resolved_iso_script(resolved_script: UnicodeScript, cjk_common_seen: bool) -> Script {
+    if is_neutral_script(resolved_script) {
+        if cjk_common_seen { Script::from_bytes(*b"Hani") } else { Script::from_bytes(*b"Latn") }
+    } else {
+        script_to_iso15924(resolved_script)
+    }
 }
 
 pub(super) fn itemize_segments_into(
@@ -341,8 +537,9 @@ pub(super) fn itemize_segments_into(
         box_splits.retain(|&b| b > byte_range.start && b < byte_range.end);
         box_splits.dedup();
     }
-    if analysis.is_plain_ascii
-        && analysis.bidi_levels().is_empty()
+    let levels = analysis.bidi_levels();
+    if analysis.is_plain_ascii_or_ui_punct
+        && levels.is_empty()
         && analysis.paragraph_level().is_ltr()
         && !flattened.has_multiple_styles
         && box_splits.is_empty()
@@ -354,9 +551,177 @@ pub(super) fn itemize_segments_into(
             style_index,
             script: Script::from_bytes(*b"Latn"),
             bidi_level: BidiLevel::new(0),
+            single_style: true,
+            uniform_font_query: true,
+            all_ascii_or_ext_punct: true,
         });
         return;
     }
+    if byte_range.start == 0
+        && byte_range.end == text.len()
+        && box_splits.is_empty()
+        && !flattened.runs.is_empty()
+        && (levels.is_empty() || levels.len() >= char_count)
+    {
+        itemize_segments_by_runs(text, analysis, flattened, out);
+        return;
+    }
+    itemize_segments_scalar(text, byte_range, analysis, flattened, box_splits, out);
+}
+
+fn itemize_segments_by_runs(
+    text: &str,
+    analysis: &Analysis,
+    flattened: &FlattenedSpans<'_, '_>,
+    out: &mut Vec<ItemizedSegment>,
+) {
+    let infos = analysis.char_info();
+    let levels = analysis.bidi_levels();
+    let para_lvl = analysis.paragraph_level();
+    let bytes = text.as_bytes();
+    let has_levels = !levels.is_empty();
+    let need_audit = !analysis.is_plain_ascii && !analysis.is_plain_ascii_or_ui_punct;
+    let (mut has_seg, mut seg_start_c, mut seg_start_b) = (false, 0_usize, 0_usize);
+    let (mut start_si, mut start_lvl) = (0_u32, para_lvl);
+    let (mut resolved_script, mut cjk_common_seen) = (UnicodeScript::Common, false);
+    let (mut single_style, mut uniform_font, mut all_ascii_punct) = (true, true, true);
+    macro_rules! flush {
+        (@push $eb:expr, $ec:expr) => {
+            out.push(ItemizedSegment {
+                byte_range: seg_start_b..$eb, char_range: seg_start_c..$ec,
+                style_index: start_si, bidi_level: start_lvl,
+                script: resolved_iso_script(resolved_script, cjk_common_seen),
+                single_style, uniform_font_query: uniform_font, all_ascii_or_ext_punct: all_ascii_punct,
+            })
+        };
+        ($eb:expr, $ec:expr) => {{ flush!(@push $eb, $ec); has_seg = false; }};
+    }
+    macro_rules! absorb_ascii {
+        ($slice:expr) => {{
+            let (sl, need_alpha) = ($slice, is_neutral_script(resolved_script));
+            if need_audit && all_ascii_punct {
+                if let Some(mask) = scan_plain_ascii(sl) {
+                    if need_alpha && (mask & super::fast_ltr::ASCII_ALPHA_MASK) != 0 { resolved_script = UnicodeScript::Latin; }
+                } else {
+                    all_ascii_punct = false;
+                    if need_alpha && sl.iter().any(u8::is_ascii_alphabetic) { resolved_script = UnicodeScript::Latin; }
+                }
+            } else if need_alpha && sl.iter().any(u8::is_ascii_alphabetic) {
+                resolved_script = UnicodeScript::Latin;
+            }
+        }};
+    }
+
+    for run in flattened.runs {
+        let (run_c_end, run_b_end) = (run.char_range.end, run.byte_range.end);
+        let (mut ci, mut bi) = (run.char_range.start, run.byte_range.start);
+        if ci >= run_c_end { continue; }
+        let run_si = run.style_index;
+        let is_ascii = run_b_end - bi == run_c_end - ci;
+        let (mut same_style, mut same_font, mut check_style) = if !has_seg || run_si == start_si {
+            (true, true, false)
+        } else {
+            let (rs, ss) = (&flattened.styles[run_si as usize], &flattened.styles[start_si as usize]);
+            (false, rs.same_font_query_as(ss), !rs.same_shaping_as(ss))
+        };
+
+        while ci < run_c_end {
+            let lvl = if has_levels { levels[ci] } else { para_lvl };
+            if !has_seg {
+                let (b, sc) = (bytes[bi], infos[ci].script);
+                let (ch_len, cjk, ok_ap) = if b < 0x80 {
+                    (1, false, !need_audit || is_audited_ascii(b))
+                } else if let Some((_, plen)) = decode_punct_at(bytes, bi) {
+                    debug_assert!(is_neutral_script(sc));
+                    (plen, false, true)
+                } else {
+                    let ch = text[bi..].chars().next().expect("valid UTF-8 char");
+                    (ch.len_utf8(), is_cjk_common_char(ch, sc), false)
+                };
+                has_seg = true;
+                (seg_start_c, seg_start_b, start_si, start_lvl) = (ci, bi, run_si, lvl);
+                (resolved_script, cjk_common_seen) = (sc, cjk);
+                (same_style, same_font, check_style) = (true, true, false);
+                (single_style, uniform_font, all_ascii_punct) = (true, true, ok_ap);
+                (ci, bi) = (ci + 1, bi + ch_len);
+                continue;
+            }
+            let can_latin = !cjk_common_seen
+                && (is_neutral_script(resolved_script) || resolved_script == UnicodeScript::Latin);
+            if is_ascii && !check_style && can_latin && infos[ci].is_grapheme_start() {
+                let seg_end_c = if !has_levels { run_c_end } else {
+                    match super::fast_ltr::find_level_change(&levels[ci..run_c_end], start_lvl) {
+                        Some(0) => { flush!(bi, ci); continue; }
+                        Some(rel) => ci + rel,
+                        None => run_c_end,
+                    }
+                };
+                (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
+                absorb_ascii!(&bytes[bi..bi + (seg_end_c - ci)]);
+                (bi, ci) = (bi + (seg_end_c - ci), seg_end_c);
+                continue;
+            }
+            if lvl != start_lvl { flush!(bi, ci); continue; }
+            let b = bytes[bi];
+            if !infos[ci].is_grapheme_start() {
+                (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
+                if b < 0x80 { all_ascii_punct &= !need_audit || is_audited_ascii(b); bi += 1; } else {
+                    all_ascii_punct = false;
+                    bi += text[bi..].chars().next().expect("valid UTF-8 char").len_utf8();
+                }
+                ci += 1;
+                continue;
+            }
+            if check_style { flush!(bi, ci); continue; }
+            if b < 0x80 {
+                if can_latin {
+                    let max_c = if !has_levels { run_c_end } else {
+                        super::fast_ltr::find_level_change(&levels[ci..run_c_end], start_lvl).map_or(run_c_end, |r| ci + r)
+                    };
+                    let max_k = (max_c - ci).min(run_b_end - bi);
+                    let mut k = 1;
+                    while k < max_k && bytes[bi + k] < 0x80 { k += 1; }
+                    (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
+                    absorb_ascii!(&bytes[bi..bi + k]);
+                    (ci, bi) = (ci + k, bi + k);
+                    continue;
+                }
+                if b.is_ascii_alphabetic() { flush!(bi, ci); continue; }
+                (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
+                all_ascii_punct &= !need_audit || is_audited_ascii(b);
+                (ci, bi) = (ci + 1, bi + 1);
+            } else if let Some((_, plen)) = decode_punct_at(bytes, bi) {
+                debug_assert!(is_neutral_script(infos[ci].script));
+                (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
+                (ci, bi) = (ci + 1, bi + plen);
+            } else {
+                let (ch, sc) = (text[bi..].chars().next().expect("valid UTF-8 char"), infos[ci].script);
+                let must_split = if is_cjk_common_char(ch, sc) {
+                    if !is_neutral_script(resolved_script) && !is_cjk_script(resolved_script) { true } else { cjk_common_seen = true; false }
+                } else if !is_neutral_script(sc) {
+                    if cjk_common_seen && !is_cjk_script(sc) { true }
+                    else if is_neutral_script(resolved_script) { resolved_script = sc; false }
+                    else { sc != resolved_script }
+                } else { false };
+                if must_split { flush!(bi, ci); continue; }
+                (single_style, uniform_font, all_ascii_punct) = (single_style & same_style, uniform_font & same_font, false);
+                (ci, bi) = (ci + 1, bi + ch.len_utf8());
+            }
+        }
+    }
+    if has_seg { flush!(@push text.len(), infos.len()); }
+}
+
+fn itemize_segments_scalar(
+    text: &str,
+    byte_range: Range<usize>,
+    analysis: &Analysis,
+    flattened: &FlattenedSpans<'_, '_>,
+    box_splits: &[usize],
+    out: &mut Vec<ItemizedSegment>,
+) {
+    let infos = analysis.char_info();
+    let char_count = infos.len();
     let slice = &text[byte_range.clone()];
     let mut box_idx = 0_usize;
     let mut chars = slice.char_indices().enumerate().peekable();
@@ -406,17 +771,15 @@ pub(super) fn itemize_segments_into(
             }
             chars.next();
         };
-        let iso = if is_neutral_script(resolved_script) {
-            if cjk_common_seen { Script::from_bytes(*b"Hani") } else { Script::from_bytes(*b"Latn") }
-        } else {
-            script_to_iso15924(resolved_script)
-        };
         out.push(ItemizedSegment {
             byte_range: seg_start_b..end_b,
             char_range: seg_start_c..end_c,
             style_index: start_si,
-            script: iso,
+            script: resolved_iso_script(resolved_script, cjk_common_seen),
             bidi_level: start_lvl,
+            single_style: false,
+            uniform_font_query: false,
+            all_ascii_or_ext_punct: false,
         });
         seg_start_c = end_c;
         seg_start_b = end_b;
@@ -694,5 +1057,114 @@ mod tests {
         let _a8 = ts.layout_rich(&clean6, &[], style, 1.0, Some(300.0));
         assert!(take_incremental_hits().0 >= 1, "edit after removing -> must hit incremental again");
         assert_eq!(take_old_certify_scan_bytes(), 0, "re-certified text after removing -> must skip old_text scan");
+    }
+
+    #[test]
+    fn itemize_segments_by_runs_matches_scalar_reference() {
+        use super::{ItemizedSegment, itemize_segments_into, itemize_segments_scalar};
+        use crate::engine::spans::{FlattenedSpans, FlattenedStyles, SpanScratch, flatten_spans};
+        use crate::engine::{Analysis, AnalysisMode, Analyzer, BaseDirection, LineBreakConfig};
+        use crate::fonts::locale::{FontStyle, FontWeight};
+
+        let base = SpanInput::plain(FamilyStack::from_slice(&[]), 14.0);
+        let mut bold = base.clone();
+        bold.weight = FontWeight::new(600.0);
+        let mut italic = base.clone();
+        italic.font_style = FontStyle::Italic;
+        let mut big = base.clone();
+        big.font_size = 20.0;
+        let ov = |tpl: &SpanInput<'static>, r: std::ops::Range<usize>| {
+            let mut s = tpl.clone();
+            s.range = r;
+            s
+        };
+
+        let cases: &[(&str, BaseDirection, Vec<SpanInput<'static>>)] = &[
+            ("Hello Привет Γειά שלום مرحبا 日本語 123", BaseDirection::Ltr, vec![]),
+            ("Hello Привет Γειά שלום مرحبا 日本語 123", BaseDirection::Rtl, vec![]),
+            ("Hello Привет Γειά שלום مرحبا 日本語 123", BaseDirection::Auto, vec![]),
+            ("abc\r\ndef", BaseDirection::Ltr, vec![ov(&big, 4..8)]),
+            ("abc\r\ndef", BaseDirection::Ltr, vec![ov(&big, 3..8), ov(&bold, 5..7)]),
+            ("e\u{0301}\u{0302}a", BaseDirection::Ltr, vec![ov(&big, 1..6)]),
+            ("e\u{0301}a", BaseDirection::Ltr, vec![ov(&big, 1..3), ov(&bold, 3..4)]),
+            ("a、123b", BaseDirection::Ltr, vec![]),
+            ("、123a", BaseDirection::Ltr, vec![ov(&bold, 3..7)]),
+            ("あ、123a", BaseDirection::Ltr, vec![]),
+            ("\u{0600}abc", BaseDirection::Ltr, vec![ov(&big, 2..5)]),
+            ("\u{2066}1.0\u{2069} \u{2066}\u{202f}\u{202f}\u{2066}code\u{2069}\u{202f}\u{202f}\u{2069} tail", BaseDirection::Ltr, vec![ov(&big, 10..20), ov(&italic, 20..30)]),
+            ("plain bold italic big", BaseDirection::Ltr, vec![ov(&bold, 6..10), ov(&italic, 11..17), ov(&big, 18..21)]),
+            ("   123   ", BaseDirection::Rtl, vec![ov(&big, 3..6)]),
+        ];
+        let mut analyzer = Analyzer::new();
+        let mut analysis = Analysis::default();
+        let mut scratch = SpanScratch::default();
+        let (mut splits, mut got, mut exp) = (Vec::new(), Vec::<ItemizedSegment>::new(), Vec::new());
+
+        let core = |v: &[ItemizedSegment]| {
+            v.iter()
+                .map(|s| {
+                    (s.byte_range.clone(), s.char_range.clone(), s.style_index, s.script, s.bidi_level)
+                })
+                .collect::<Vec<_>>()
+        };
+        for (idx, (text, dir, overrides)) in cases.iter().enumerate() {
+            analyzer.analyze(text, *dir, AnalysisMode::default(), LineBreakConfig::default(), &[], &mut analysis);
+            let flat = flatten_spans(text, &base, overrides, &mut scratch);
+            itemize_segments_into(text, 0..text.len(), &analysis, &flat, &[], &mut splits, &mut got);
+            exp.clear();
+            itemize_segments_scalar(text, 0..text.len(), &analysis, &flat, &[], &mut exp);
+            assert_eq!(core(&got), core(&exp), "case {idx}: {text:?} ({dir:?})");
+            for seg in &got {
+                let st0 = &flat.styles[seg.style_index as usize];
+                if seg.single_style {
+                    assert!(seg.char_range.clone().all(|c| flat.char_style_index(c) == seg.style_index), "case {idx}: single_style");
+                    assert!(seg.uniform_font_query, "case {idx}: single_style implies uniform_font");
+                }
+                if seg.uniform_font_query {
+                    assert!(seg.char_range.clone().all(|c| flat.styles[flat.char_style_index(c) as usize].same_font_query_as(st0)), "case {idx}: uniform_font");
+                }
+                if seg.all_ascii_or_ext_punct {
+                    assert!(crate::engine::ascii_table::scan_plain_ascii_or_punct(&text.as_bytes()[seg.byte_range.clone()]).is_some(), "case {idx}: all_ascii_or_ext_punct");
+                }
+            }
+        }
+        // Single-style, same-font multi-style (link), mixed-font, and tab/control tag checks.
+        let mut link = base.clone();
+        link.span_id = 42;
+        for (text, ovs, single_seg, exp_flags) in [
+            ("plain\u{202F}x", vec![], true, (true, true, true)),
+            ("plain\u{2066}x\u{2069}", vec![], false, (true, true, true)),
+            ("a link b", vec![ov(&link, 2..6)], true, (false, true, true)),
+            ("a bold b", vec![ov(&bold, 2..6)], true, (false, false, true)),
+            ("a\tb", vec![], true, (true, true, false)),
+            ("a\u{202F}\u{200B}b", vec![ov(&bold, 1..7)], true, (false, false, true)),
+        ] {
+            analyzer.analyze(text, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), &[], &mut analysis);
+            let flat = flatten_spans(text, &base, &ovs, &mut scratch);
+            itemize_segments_into(text, 0..text.len(), &analysis, &flat, &[], &mut splits, &mut got);
+            if single_seg {
+                assert_eq!(got.len(), 1, "expected 1 seg for {text:?}");
+            } else {
+                assert!(!got.is_empty());
+            }
+            for seg in &got {
+                assert_eq!((seg.single_style, seg.uniform_font_query, seg.all_ascii_or_ext_punct), exp_flags, "flags for {text:?}");
+            }
+        }
+
+        // Empty `flattened.runs` (as used by `shape_window_into` on full-text windows) still falls back safely.
+        let win_text = "abc \u{2066}def\u{2069}";
+        analyzer.analyze(win_text, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), &[], &mut analysis);
+        let empty_runs = FlattenedSpans {
+            styles: FlattenedStyles::Single([base]),
+            runs: &[],
+            char_style_indices: &[],
+            has_multiple_styles: false,
+        };
+        itemize_segments_into(win_text, 0..win_text.len(), &analysis, &empty_runs, &[], &mut splits, &mut got);
+        exp.clear();
+        itemize_segments_scalar(win_text, 0..win_text.len(), &analysis, &empty_runs, &[], &mut exp);
+        assert_eq!(got, exp);
+        assert!(!got.is_empty());
     }
 }

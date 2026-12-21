@@ -19,6 +19,26 @@ use super::*;
     matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::Ime(_))
 }
 
+/// Whether `event` is user input targeting a macOS window that should probe and clear a stale
+/// `Cover::System` when AppKit already reports the window visible and unminimized.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+pub(crate) fn should_probe_macos_stale_system_cover(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorEntered { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_)
+            | WindowEvent::PinchGesture { .. }
+            | WindowEvent::RotationGesture { .. }
+            | WindowEvent::DoubleTapGesture { .. }
+            | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Ime(_)
+    )
+}
+
 /// Returns `true` only when a cover update genuinely transitioned a window from covered to
 /// uncovered. A no-op `Occluded(false)` confirming visibility already drawn under `PresumeShown`
 /// returns `false` so Frame 1's `Damage` baseline is preserved.
@@ -126,6 +146,13 @@ impl Host {
             _ => {}
         }
         #[cfg(target_os = "macos")]
+        if self.life.covered_by(Cover::System)
+            && !self.life.finished()
+            && should_probe_macos_stale_system_cover(&event)
+        {
+            let _ = self.recover_stale_macos_system_cover();
+        }
+        #[cfg(target_os = "macos")]
         if !matches!(event, WindowEvent::RedrawRequested) && let Some(w) = &mut self.win {
             w.native.demote_expose.clear();
         }
@@ -204,6 +231,19 @@ impl Host {
             }
         }
         #[cfg(target_os = "macos")]
+        let event = if matches!(event, WindowEvent::Occluded(true))
+            && !self.macos_window.launcher
+            && let Some(w) = self.win.as_ref()
+        {
+            WindowEvent::Occluded(geometry::resolve_macos_occluded(
+                true,
+                w.natively_occluded(),
+                w.is_minimized_native(),
+            ))
+        } else {
+            event
+        };
+        #[cfg(target_os = "macos")]
         if matches!(
             event,
             WindowEvent::Moved(_)
@@ -264,6 +304,10 @@ impl Host {
             _ => false,
         };
         if stops {
+            #[cfg(target_os = "windows")]
+            if let Some(l) = self.win.as_mut() {
+                l.native.tooltip.hide();
+            }
             self.land_frame();
             if matches!(event, WindowEvent::Occluded(true)) {
                 self.land_opacity_if_occluded();
@@ -297,6 +341,10 @@ impl Host {
             });
             // Alpha-zero launcher panels remain renderable on explicit invalidation.
             // Their native occlusion transitions must not settle or redraw a reveal.
+            #[cfg(target_os = "macos")]
+            let was_shrunk = !occluded
+                && self.life.shown()
+                && self.win.as_ref().is_some_and(|w| w.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk);
             if !(self.macos_window.launcher && cfg!(target_os = "macos")) {
                 let was_covered = self.life.covered();
                 let rest_before = self.rest;
@@ -337,7 +385,7 @@ impl Host {
             }
             #[cfg(target_os = "macos")]
             if !occluded && !self.macos_window.launcher {
-                self.on_macos_window_uncovered(event_loop);
+                self.on_macos_window_uncovered_internal(event_loop, was_shrunk);
             }
             return;
         }
@@ -409,7 +457,7 @@ impl Host {
                 ..
             } => self.on_keyboard_input(event_loop, event),
             WindowEvent::Ime(ime) => self.on_ime(event_loop, ime),
-            WindowEvent::MouseWheel { delta, phase, .. } => self.on_wheel(delta, phase),
+            WindowEvent::MouseWheel { delta, phase, source, .. } => self.on_wheel(delta, phase, source),
             WindowEvent::PinchGesture { delta, phase, .. } => self.on_pinch(delta, phase),
             WindowEvent::RotationGesture { delta, phase, .. } => self.on_rotation(delta, phase),
             WindowEvent::DoubleTapGesture { .. } => self.on_double_tap(),
@@ -554,7 +602,16 @@ impl Host {
                 let rt = app.rt_mut();
                 let changed = rt.env.system_dark != dark;
                 rt.set_system_dark(dark);
-                if changed || rt.help_tooltip().is_some() {
+                #[cfg(target_os = "macos")]
+                let accent_changed = {
+                    let accent = crate::platform::accent::current_for_scheme(self.color_scheme, dark);
+                    let prev = rt.system_accent();
+                    rt.set_system_accent(accent);
+                    accent != prev
+                };
+                #[cfg(not(target_os = "macos"))]
+                let accent_changed = false;
+                if changed || accent_changed || rt.help_tooltip().is_some() {
                     l.request_redraw();
                 }
             }
@@ -650,6 +707,60 @@ impl Host {
             });
         if let Some((wx, wy)) = pt {
             self.show_macos_lookup_at(wx, wy);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use winit::dpi::{PhysicalPosition, PhysicalSize};
+    use winit::event::{
+        DeviceId, ElementState, Ime, Modifiers, MouseButton, MouseScrollDelta, MouseScrollSource,
+        TouchPhase,
+        WindowEvent,
+    };
+
+    use super::should_probe_macos_stale_system_cover;
+
+    #[test]
+    fn macos_stale_system_cover_probe_matches_user_input_only() {
+        let dev = DeviceId::dummy();
+        let probes = [
+            WindowEvent::CursorMoved { device_id: dev, position: PhysicalPosition::new(1.0, 2.0) },
+            WindowEvent::CursorEntered { device_id: dev },
+            WindowEvent::MouseInput {
+                device_id: dev,
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+            },
+            WindowEvent::MouseWheel {
+                device_id: dev,
+                delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+                phase: TouchPhase::Moved,
+                source: MouseScrollSource::Unknown,
+            },
+            WindowEvent::PinchGesture { device_id: dev, delta: 0.1, phase: TouchPhase::Moved },
+            WindowEvent::RotationGesture { device_id: dev, delta: 1.0, phase: TouchPhase::Moved },
+            WindowEvent::DoubleTapGesture { device_id: dev },
+            WindowEvent::Ime(Ime::Commit(String::new())),
+        ];
+        for ev in &probes {
+            assert!(should_probe_macos_stale_system_cover(ev), "expected probe for {ev:?}");
+        }
+        let non_probes = [
+            WindowEvent::Occluded(true),
+            WindowEvent::Occluded(false),
+            WindowEvent::Focused(true),
+            WindowEvent::Focused(false),
+            WindowEvent::RedrawRequested,
+            WindowEvent::CursorLeft { device_id: dev },
+            WindowEvent::ModifiersChanged(Modifiers::default()),
+            WindowEvent::Moved(PhysicalPosition::new(0, 0)),
+            WindowEvent::Resized(PhysicalSize::new(100, 100)),
+            WindowEvent::ScreenChanged,
+        ];
+        for ev in &non_probes {
+            assert!(!should_probe_macos_stale_system_cover(ev), "unexpected probe for {ev:?}");
         }
     }
 }

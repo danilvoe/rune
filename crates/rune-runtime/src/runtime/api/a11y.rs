@@ -50,10 +50,36 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     #[doc(hidden)] pub fn a11y_deactivate(&mut self) { self.core_mut().a11y_deactivate(); }
 
+    /// Whether the host currently reports an active OS screen reader, matching
+    /// [`Cx::system_screen_reader`](crate::Cx::system_screen_reader) and
+    /// [`Tx::system_screen_reader`](crate::Tx::system_screen_reader). Defaults to `false` in
+    /// headless runs and on platforms without a cached OS probe (including `wasm32`).
+    #[inline(always)]
+    pub fn system_screen_reader(&self) -> bool {
+        self.core().host.system_screen_reader
+    }
+
+    /// Sets what [`Self::system_screen_reader`],
+    /// [`Cx::system_screen_reader`](crate::Cx::system_screen_reader), and
+    /// [`Tx::system_screen_reader`](crate::Tx::system_screen_reader) report (for hosts and
+    /// headless tests). Marks the view dirty only when the value changes and the last committed
+    /// view (or a reused `memo` / `region`) read `Cx::system_screen_reader`, and disarms any
+    /// pending covered-window accessibility refresh when turned off.
+    #[inline(always)]
+    pub fn set_system_screen_reader(&mut self, active: bool) {
+        self.core_mut().set_system_screen_reader(active);
+    }
+
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline(always)]
-    #[doc(hidden)] pub fn set_system_screen_reader(&mut self, active: bool) {
-        self.core_mut().set_system_screen_reader(active);
+    #[doc(hidden)] pub fn a11y_expand_static_text_runs(&self) -> bool {
+        self.core().a11y_expand_static_text_runs()
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn set_a11y_expand_static_text_runs(&mut self, expand: bool) {
+        self.core_mut().set_a11y_expand_static_text_runs(expand);
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -132,6 +158,10 @@ impl<S: 'static> Runtime<S> {
     /// Safe to call from headless [`Runtime`] tests, [`App::on_frame_drawn`](crate::App::on_frame_drawn),
     /// or after [`Runtime::frame`]; from handlers, `poll`, or [`App::on_quit`](crate::App::on_quit)
     /// (web `pagehide`), use [`Tx::snapshot_static_html`](crate::Tx::snapshot_static_html).
+    ///
+    /// Requires the `static-html-snapshot` Cargo feature on `rune` (implied by `default`,
+    /// `headless`, `devtools`, and `tooling`, and independent of `a11y-tree`). Otherwise, returns
+    /// `Err(StaticHtmlError::FeatureDisabled)`.
     #[inline(always)]
     pub fn snapshot_static_html(
         &self,

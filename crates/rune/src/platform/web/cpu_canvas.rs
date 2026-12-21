@@ -206,6 +206,10 @@ impl CpuCanvas {
         self.cap = cap;
     }
 
+    #[inline]
+    pub(super) const fn is_transparent(&self) -> bool {
+        self.transparent
+    }
     /// Current backing resolution cap tier on this canvas.
     pub(super) fn cap(&self) -> CpuBackingCap {
         self.cap
@@ -455,9 +459,10 @@ impl CpuCanvas {
                 .native_surfaces(!rt.surfaces.is_empty())
                 .compositor(has_compositor)
                 .font_smoothing(rt.font_smoothing());
-            if lcd_off {
-                scene = scene.lcd(false);
-            }
+            // `paint_at_scale` (`backing_scale < native_scale`) runs an isolated walk (`sid = 0`).
+            let spatial_nodes = if scaled.is_none() { rt.spatial_nodes() } else { &[] };
+            if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
+            if lcd_off { scene = scene.lcd(false); }
             match self.painter.paint(&scene, &mut Target::new(&mut self.buffer, w, h)) {
                 Ok(painted) => (painted, false, false),
                 Err(reason) => {
@@ -672,8 +677,8 @@ impl CpuCanvas {
             return false;
         }
         let requests = rt.take_subtree_captures();
-        for (id, key) in requests {
-            let res = self.painter.capture_subtree_core(rt, &key);
+        for (id, key, options) in requests {
+            let res = if let Some(o) = options { self.painter.capture_subtree_with_core(rt, &key, o) } else { self.painter.capture_subtree_core(rt, &key) };
             rt.resolve_subtree_capture(id, res);
         }
         true
@@ -687,7 +692,7 @@ impl CpuCanvas {
     pub(super) fn give_back(
         &mut self,
         all: bool,
-        resident: &mut std::collections::HashMap<u64, u64>,
+        resident: &mut rune_core::HashMap<u64, u64>,
     ) -> CpuGiveBackOutcome {
         let evicted = self.painter.give_back(all, resident);
         if all {
@@ -743,23 +748,17 @@ fn native_scene_for_attribution<'a>(
     has_compositor: bool,
     transparent: bool,
 ) -> Scene<'a> {
-    let mut scene = Scene::new(
-        &rt.instances,
-        &rt.text.atlas,
-        &rt.images,
-        (size.0.max(1), size.1.max(1)),
-        rt.clear_color(),
-    )
-    .srgb_blend(rt.srgb_blend())
-    .fade_stops(rt.fade_stops())
-    .backdrop_filters(rt.backdrop_filters())
-    .effect_backdrops(rt.effect_backdrops())
-    .native_surfaces(!rt.surfaces.is_empty())
-    .compositor(has_compositor)
-    .font_smoothing(rt.font_smoothing());
-    if transparent {
-        scene = scene.lcd(false);
-    }
+    let mut scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (size.0.max(1), size.1.max(1)), rt.clear_color())
+        .srgb_blend(rt.srgb_blend())
+        .fade_stops(rt.fade_stops())
+        .backdrop_filters(rt.backdrop_filters())
+        .effect_backdrops(rt.effect_backdrops())
+        .native_surfaces(!rt.surfaces.is_empty())
+        .compositor(has_compositor)
+        .font_smoothing(rt.font_smoothing());
+    let spatial_nodes = rt.spatial_nodes();
+    if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
+    if transparent { scene = scene.lcd(false); }
     scene
 }
 

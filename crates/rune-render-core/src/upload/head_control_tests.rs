@@ -128,7 +128,7 @@ fn managed_head_texture_is_send_and_sync() {
 
 #[test]
 fn pinned_same_thread_release_and_drop_only() {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<pinned::OwnerTable<NonSendTex>>> = const { RefCell::new(None) };
     }
     fn dispose_entry(inbox: &Arc<pinned::OwnerInbox>, id: u64, disp: pinned::Disposition) {
@@ -181,7 +181,7 @@ fn pinned_same_thread_release_and_drop_only() {
 
 #[test]
 fn pinned_explicit_clear_reclaims_without_tls_drop_and_allows_recreation() {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<pinned::OwnerTable<NonSendTex>>> = const { RefCell::new(None) };
     }
     fn dispose_entry(inbox: &Arc<pinned::OwnerInbox>, id: u64, disp: pinned::Disposition) {
@@ -243,7 +243,7 @@ fn pinned_explicit_clear_reclaims_without_tls_drop_and_allows_recreation() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pinned_off_thread_release_defers_destroy_to_owner_thread() {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<pinned::OwnerTable<NonSendTex>>> = const { RefCell::new(None) };
     }
     fn dispose_entry(inbox: &Arc<pinned::OwnerInbox>, id: u64, disp: pinned::Disposition) {
@@ -283,7 +283,7 @@ fn pinned_off_thread_release_defers_destroy_to_owner_thread() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pinned_off_thread_drop_without_release_drops_without_destroy() {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<pinned::OwnerTable<NonSendTex>>> = const { RefCell::new(None) };
     }
     fn dispose_entry(inbox: &Arc<pinned::OwnerInbox>, id: u64, disp: pinned::Disposition) {
@@ -320,7 +320,7 @@ fn pinned_off_thread_drop_without_release_drops_without_destroy() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pinned_owner_thread_exit_reclaims_and_ignores_late_off_thread_release() {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<pinned::OwnerTable<NonSendTex>>> = const { RefCell::new(None) };
     }
     fn dispose_entry(inbox: &Arc<pinned::OwnerInbox>, id: u64, disp: pinned::Disposition) {
@@ -389,7 +389,7 @@ fn pinned_owner_thread_exit_reclaims_and_ignores_late_off_thread_release() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pinned_concurrent_workers_lock_free_push_and_drain() {
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<pinned::OwnerTable<NonSendTex>>> = const { RefCell::new(None) };
     }
     fn dispose_entry(inbox: &Arc<pinned::OwnerInbox>, id: u64, disp: pinned::Disposition) {
@@ -603,4 +603,30 @@ fn owned_mip_group_lease_disarms_on_sibling_mip_growth_and_releases_all_on_budge
     assert_eq!(group2.remove_mip(0), (true, None));
     assert_eq!((s3.destroyed.load(Ordering::Acquire), s3.dropped.load(Ordering::Acquire)), (0, 1));
     assert!(!lease2.make_non_volatile());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn owned_mip_group_control_with_slot_evicts_once_on_active_release() {
+    let group = OwnedMipGroupControl::new_with_slot(true, None, 42);
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let probe = MipGroupProbe {
+        destroyed: Arc::clone(&destroyed),
+        dropped: Arc::clone(&dropped),
+        volatile: Arc::new(AtomicBool::new(false)),
+    };
+    assert_eq!(group.upsert_probe_for_test(0, probe, 128), 128);
+    let old_lease = OwnedMipGroupLease::new(Arc::clone(&group));
+    let active_lease = OwnedMipGroupLease::new(Arc::clone(&group));
+    old_lease.disarm_for_replace();
+    old_lease.release();
+    assert_eq!(group.evict_count_for_test(), 0);
+    assert_eq!(destroyed.load(Ordering::Acquire), 0);
+
+    active_lease.release();
+    active_lease.release();
+    assert_eq!(group.evict_count_for_test(), 1);
+    assert_eq!((destroyed.load(Ordering::Acquire), dropped.load(Ordering::Acquire)), (1, 1));
+    assert_eq!(group.mip_count_for_test(), 0);
 }

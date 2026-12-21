@@ -249,14 +249,15 @@ pub(crate) fn next_line_span(bytes: &[u8], from: usize) -> (usize, usize, LineEn
     (bytes.len(), bytes.len(), LineEnding::None)
 }
 
-/// Stateless one-shot [`Lang::AUTO`](crate::Lang::AUTO) highlighting over `src` (allocates zero
-/// WebAssembly linear memory and matches [`crate::HighlightSession`] token for token).
-pub(crate) fn highlight(src: &str) -> Vec<(Range<usize>, Token)> {
+/// Stateless one-shot [`Lang::AUTO`](crate::Lang::AUTO) highlighting over `src`, appending token
+/// runs to `out` without clearing it (allocates zero WebAssembly linear memory and matches
+/// [`crate::HighlightSession`] token for token).
+pub(crate) fn highlight_into(src: &str, out: &mut Vec<(Range<usize>, Token)>) {
     if src.is_empty() {
-        return Vec::new();
+        return;
     }
     let bytes = src.as_bytes();
-    let mut out = Vec::with_capacity(src.len() / 6);
+    out.reserve(src.len() / 6);
     let mut line_runs = Vec::new();
     let mut state = LineState::Normal;
     let mut line_start = 0usize;
@@ -283,7 +284,6 @@ pub(crate) fn highlight(src: &str) -> Vec<(Range<usize>, Token)> {
         }
         line_start = next_start;
     }
-    out
 }
 
 /// Scans `line` starting at `start_byte` (`0 <= start_byte <= line.len()`), stopping either at
@@ -686,25 +686,25 @@ pub(crate) fn lex_line_slice(
     (i, state, ctx)
 }
 
-pub(super) const PLAIN_TAGS: [&str; 23] = [
+pub(super) static PLAIN_TAGS: [&str; 23] = [
     "adoc", "ansi", "ascii", "asciidoc", "imba", "logs", "marko", "math", "no-highlight",
     "nohighlight", "none", "off", "output", "plain", "plaintext", "raw", "restructuredtext", "rst",
     "stderr", "stdout", "terminal", "text", "txt",
 ];
 
-pub(super) const CONTROL_KEYWORDS: [&str; 34] = [
+pub(super) static CONTROL_KEYWORDS: [&str; 34] = [
     "await", "break", "case", "catch", "continue", "default", "defer", "do", "elif", "else",
     "errdefer", "except", "fallthrough", "finally", "for", "goto", "handle", "if", "loop",
     "match", "perform", "raise", "resume", "return", "select", "switch", "then", "throw", "try",
     "unless", "until", "when", "while", "yield",
 ];
 
-pub(super) const BUILTIN_CONSTANTS: [&str; 13] = [
+pub(super) static BUILTIN_CONSTANTS: [&str; 13] = [
     "Err", "False", "None", "Ok", "Some", "True", "false", "iota", "nil", "none", "null",
     "true", "undefined",
 ];
 
-pub(super) const KEYWORDS: [&str; 144] = [
+pub(super) static KEYWORDS: [&str; 144] = [
     "Self", "abstract", "alias", "alignas", "alignof", "and", "as", "async", "auto", "begin",
     "bit_set", "borrowed", "box", "by", "chan", "class", "comptime", "concept", "const",
     "constexpr", "context", "crate", "data", "def", "deriving", "distinct", "dyn", "effect",
@@ -723,7 +723,7 @@ pub(super) const KEYWORDS: [&str; 144] = [
     "with", "world", "xor",
 ];
 
-pub(super) const BUILTIN_TYPES: [&str; 58] = [
+pub(super) static BUILTIN_TYPES: [&str; 58] = [
     "any", "b16", "b32", "b64", "b8", "bool", "boolean", "byte", "char", "complex128",
     "complex64", "cstring", "double", "f128", "f16", "f32", "f64", "float", "float16",
     "float32", "float64", "i128", "i16", "i32", "i64", "i8", "int", "int16", "int32", "int64",
@@ -732,7 +732,7 @@ pub(super) const BUILTIN_TYPES: [&str; 58] = [
     "unknown", "usize", "vec2", "vec3", "vec4", "void",
 ];
 
-pub(super) const PREPROC_DIRECTIVES: [&str; 34] = [
+pub(super) static PREPROC_DIRECTIVES: [&str; 34] = [
     "align", "assert", "bounds_check", "caller_location", "config", "define", "elif", "else",
     "endif", "error", "extension", "force_inline", "force_no_inline", "if", "ifdef", "ifndef",
     "import", "include", "line", "load", "location", "no_bounds_check", "optional_ok", "packed",

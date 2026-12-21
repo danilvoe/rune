@@ -108,7 +108,7 @@ pub struct PlatformRuntimeHooks {
     #[cfg(target_os = "linux")]
     #[doc(hidden)]
     pub wayland_primary_needs_wake: fn() -> bool,
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     #[doc(hidden)]
     pub ios_register_remote_notifications: fn(),
     #[doc(hidden)]
@@ -171,6 +171,9 @@ pub struct PlatformRuntimeHooks {
     #[cfg(feature = "desktop-shell")]
     #[doc(hidden)]
     pub trash_paths_native: fn(Vec<std::path::PathBuf>, TrashReply) -> Result<(), TrashError>,
+    #[cfg(feature = "desktop-shell")]
+    #[doc(hidden)]
+    pub quick_look_path_native: fn(std::path::PathBuf) -> Result<(), OpenPathError>,
 }
 
 /// Window- and frame-level host hooks supplied by the host crate.
@@ -308,7 +311,7 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
     wayland_primary_dispatch_pending: || false,
     #[cfg(target_os = "linux")]
     wayland_primary_needs_wake: || false,
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     ios_register_remote_notifications: || {},
     take_foreground_requests: rune_el::runtime_pods::foreground::take_requests,
     live_page_url_gen: || 0,
@@ -348,6 +351,8 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
         reply.disarm();
         Err(TrashError::Unsupported)
     },
+    #[cfg(feature = "desktop-shell")]
+    quick_look_path_native: |_| Err(OpenPathError::Unsupported),
 };
 
 static DEFAULT_WINDOW: WindowRuntimeHooks = WindowRuntimeHooks {
@@ -607,6 +612,7 @@ impl Drop for ScrollBarsScope {
 #[doc(hidden)]
 pub struct ProfileScope {
     token: u8,
+    _watchdog: crate::runtime::watchdog::PhaseGuard,
     _not_send: PhantomData<*const ()>,
 }
 
@@ -842,7 +848,7 @@ pub fn wayland_primary_needs_wake() -> bool {
     (platform().wayland_primary_needs_wake)()
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 #[inline]
 #[doc(hidden)]
 pub fn ios_register_remote_notifications() {
@@ -1006,6 +1012,13 @@ pub fn trash_paths_native(
     (platform().trash_paths_native)(paths, reply)
 }
 
+#[cfg(feature = "desktop-shell")]
+#[inline]
+#[doc(hidden)]
+pub fn quick_look_path_native(path: std::path::PathBuf) -> Result<(), OpenPathError> {
+    (platform().quick_look_path_native)(path)
+}
+
 #[inline]
 #[doc(hidden)]
 pub fn app_color_scheme() -> crate::ColorScheme {
@@ -1021,9 +1034,11 @@ pub fn read_surface_stats(shared: &Mutex<crate::SurfaceStats>) -> crate::Surface
 #[inline(always)]
 #[doc(hidden)]
 pub fn frame_profile_scope(phase: Phase) -> ProfileScope {
+    let _watchdog = crate::runtime::watchdog::enter_profile_phase(phase);
     let token = (window().frame_profile_enter)(phase);
     ProfileScope {
         token,
+        _watchdog,
         _not_send: PhantomData,
     }
 }

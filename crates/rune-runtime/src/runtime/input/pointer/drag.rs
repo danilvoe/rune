@@ -34,6 +34,7 @@ impl RuntimeCore {
             || matches!(owners.rotate, capture::GestureOwner::Owned(_))
             || matches!(owners.touch_wheel, capture::GestureOwner::Owned(_));
         let unended = has_owned.then(|| Box::new(std::mem::take(&mut self.pointer.gesture_owners)));
+        self.clear_observed_pointer_down();
         self.cancel_pointer_keep_raw_touches_with(keep_hover && !was_left);
         unended
     }
@@ -117,14 +118,22 @@ impl RuntimeCore {
         if self.cancel_long_press_drag_with(escaped) { return true; }
         if self.cancel_mouse_scroll_drag().is_some() { return true; }
         if self.edit.text_drag.cancel() {
-            self.edit.input_click.clear();
-            self.drop_press();
+            self.finish_cancelled_text_drag();
             return true;
         }
         if self.cancel_drag_at_with(self.pointer.pos, escaped) { return true; }
         if !self.edit.selectable.phase.dragging() || self.edit.input_click.captured() { return false; }
         self.drop_press();
         true
+    }
+
+    /// Clears input/selection click state and releases any held press after `TextDragState`
+    /// cancels outside `release`, so a later button release cannot fire an ancestor `on_press`.
+    #[inline]
+    #[doc(hidden)] pub fn finish_cancelled_text_drag(&mut self) {
+        self.edit.input_click.clear();
+        self.edit.selectable.presses.clear();
+        self.drop_press();
     }
 
     /// Lets go of the held press without a click: a cancel, a drag-out taking the pointer, a
@@ -153,12 +162,13 @@ impl RuntimeCore {
         let Some(held) = self.pointer.press.held() else { return false };
         let Some(fallback) = held.drag_handler.clone() else { return false };
         let live = self.node_index(&held.path).filter(|&i| self.drags_with(i, held.button));
-        let handler = live.and_then(|i| self.tree.nodes[i].handlers.on_drag.clone()).unwrap_or(fallback);
+        let handler = live.and_then(|i| self.tree.node(i).handlers.on_drag.clone()).unwrap_or(fallback);
+        let node_path = live.map_or_else(|| types::NodePath::from(held.path.as_str()), |i| self.tree.node(i).path.clone());
         let at = held.at;
         let (x, y) = point.unwrap_or(at);
         let (dx, dy) = (x - at.0, y - at.1);
         let [lx, ly] = match live {
-            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.nodes[i].id) => self.to_local(i, x, y),
+            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id) => self.to_local(i, x, y),
             _ => [held.drag.start_x + dx, held.drag.start_y + dy],
         };
         let screen = self.screen_at(x, y);
@@ -166,8 +176,8 @@ impl RuntimeCore {
         if held.button == crate::PointerButton::Secondary { self.pointer.clear_secondary(); }
         let time = self.sample_drag_time(&held.vel);
         let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped, window: [x, y], screen, velocity: [0.0; 2], time, frame_id: self.frame.active_frame_id(), telemetry: self.pointer.drag_telemetry(held.drag.telemetry), ..held.drag };
-        self.pointer.push_drag_gone(held.path.clone(), handler);
-        self.frame.queue.push_press(Action::Drag(held.path, d, held.button), held.activation);
+        self.pointer.push_drag_gone(held.path, handler);
+        self.frame.queue.push_press(Action::Drag(node_path, d, held.button), held.activation);
         self.pointer.end_press_repeat();
         true
     }
@@ -257,7 +267,7 @@ impl RuntimeCore {
             && !self.node_disabled(i)
             && self.drags_with(i, button)
         {
-            let fresh = self.tree.nodes[i].handlers.on_drag.clone();
+            let fresh = self.tree.node(i).handlers.on_drag.clone();
             if let Some(held) = self.pointer.press.held_mut() {
                 held.drag_handler = fresh;
             }
@@ -284,16 +294,17 @@ impl RuntimeCore {
         held.drag_out = None;
         let (press, activation) = (held.at, held.activation);
         let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else { return false };
-        let Some(f) = self.tree.nodes[i].handlers.drag_out.clone() else { return false };
+        let Some(f) = self.tree.node(i).handlers.drag_out.clone() else { return false };
         let Some(item) = f(app.states_ref()).filter(|item| !item.is_empty()) else { return false };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
+        let node_path = n.path.clone();
         let r = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i)));
         let clip = self.presented_clip_for(i, self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale), false);
         let (x0, y0) = (r[0].max(clip[0]), r[1].max(clip[1]));
         let rect = [x0, y0, ((r[0] + r[2]).min(clip[2]) - x0).max(0.0), ((r[1] + r[3]).min(clip[3]) - y0).max(0.0)];
         log_event!(self, "drag-out {path}");
         self.drop_drag_out_request();
-        self.frame.queue.push_press(Action::DragStart(path.clone()), activation);
+        self.frame.queue.push_press(Action::DragStart(node_path), activation);
         self.pointer.drag_out_request = Some(crate::drag_out::DragOutStart { path, item, rect, bounds: r, press });
         self.drop_press();
         self.pointer_leave();
@@ -304,7 +315,7 @@ impl RuntimeCore {
     /// behind its start, so `on_drag_start` is always followed by `on_drag_end`.
     #[doc(hidden)] pub fn drop_drag_out_request(&mut self) {
         if let Some(start) = self.pointer.drag_out_request.take() {
-            self.frame.queue.push(Action::DragEnd(start.path, crate::DragOutcome::Cancelled));
+            self.frame.queue.push(Action::DragEnd(start.path.into(), crate::DragOutcome::Cancelled));
         }
     }
 
@@ -323,7 +334,7 @@ impl RuntimeCore {
     ) -> bool {
         self.host.titlebar.other_press();
         let now = self.now_clock();
-        let path = self.tree.nodes[ti].path.clone();
+        let path = self.tree.node(ti).path.clone();
         let clicks = self.pointer.press_click(
             &path,
             crate::PointerButton::Primary,
@@ -335,7 +346,7 @@ impl RuntimeCore {
         if !touch {
             self.apply_press_focus(ti, x, y, false);
         }
-        let n = &self.tree.nodes[ti];
+        let n = self.tree.node(ti);
         let d = self.down_drag(ti, x, y, clicks, touch);
         let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
         let click_slop = n.handlers.click_slop.filter(|_| !touch);

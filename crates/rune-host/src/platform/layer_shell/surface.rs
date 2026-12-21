@@ -23,18 +23,19 @@ impl LayerSurface {
     /// Wayland, the compositor lacks layer-shell, or the display connection fails.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn new(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
-        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, Default::default(), output_id, hold_keys, None, None)
+        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, Default::default(), output_id, hold_keys, None, None, crate::platform::wayland::drop::types::DropInterest::ALL)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_layer_config(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, layer_config: crate::overlay::wayland_layer::WaylandLayerConfig, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
-        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, layer_config, output_id, hold_keys, None, None)
+        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, layer_config, output_id, hold_keys, None, None, crate::platform::wayland::drop::types::DropInterest::ALL)
     }
 
     /// Like [`LayerSurface::new`], carrying the Wayland layer-shell configuration, target output's
-    /// logical area, and tracked display-local pointer coordinates so `OverlayPlacement::AtPointer`
-    /// and bar/dock options commit before the compositor's initial `configure`.
+    /// logical area, tracked display-local pointer coordinates, and initial drop payload interest
+    /// so `OverlayPlacement::AtPointer`, bar/dock options, and `wl_data_device` filtering are set
+    /// before the compositor's initial `configure`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_anchored(
         display: RawDisplayHandle,
@@ -48,6 +49,7 @@ impl LayerSurface {
         hold_keys: bool,
         output_area: Option<(f32, f32)>,
         pointer_anchor: Option<(f32, f32)>,
+        drop_interest: crate::platform::wayland::drop::types::DropInterest,
     ) -> Result<LayerSurface, NewError> {
         let RawDisplayHandle::Wayland(display) = display else { return Err(NewError::Unavailable) };
         let want_keys = options.keys.takes_keys();
@@ -129,6 +131,7 @@ impl LayerSurface {
             role: role::SurfaceRole::Layer(layer),
             surface,
             current_scale,
+            staged: placement::StagedSurfaceState::default(),
             display: display.display,
             seen_drain_gen,
             close_reason: None,
@@ -139,8 +142,10 @@ impl LayerSurface {
             key_watchdog_stall: key_watchdog::STALL_TIMEOUT,
             globals,
         };
+        this.set_drop_interest(drop_interest);
         this.sync_data_device();
         this.place(at);
+        this.flush_staged();
         this.surface.commit();
         this.flush_checked();
         if this.state.readiness.closed() { return Err(NewError::Unavailable); }
@@ -450,8 +455,26 @@ impl LayerSurface {
     /// True when `commit()` will issue a bufferless `wl_surface.commit()` for this role.
     pub fn can_commit_bufferless(&self) -> bool { self.role.can_commit_bufferless(self.is_configured()) }
 
-    /// Commit role state (placement) without a new buffer; wgpu's present commits buffers.
+    /// Flushes staged role/scale state and commits without a new buffer; wgpu's present commits buffers.
     pub fn commit(&mut self) {
+        if !self.role.can_commit_bufferless(self.is_configured()) { return; }
+        self.flush_staged();
+        self.surface.commit();
+        self.flush_checked();
+    }
+
+    /// Flushes only staged layer and placement state (leaving `scale_and_size` staged for the
+    /// next buffer presentation) and commits without a new buffer.
+    pub fn commit_staged_geometry_only(&mut self) {
+        if !self.role.can_commit_bufferless(self.is_configured()) { return; }
+        self.flush_staged_geometry_only();
+        self.surface.commit();
+        self.flush_checked();
+    }
+
+    /// Commits pending non-staged surface state (such as input regions or a size-configure
+    /// request) without flushing staged layer, placement, or scale/viewport updates.
+    pub fn commit_without_staged(&mut self) {
         if !self.role.can_commit_bufferless(self.is_configured()) { return; }
         self.surface.commit();
         self.flush_checked();
@@ -463,6 +486,13 @@ impl LayerSurface {
     /// Last backing scale applied to this surface (exact fractional 120ths or whole integer).
     pub fn current_scale(&self) -> scale_machine::SurfaceScale { self.current_scale }
 
+    /// Updates [`Self::current_scale`] immediately and stages buffer-scale and viewport updates
+    /// until the next [`Self::flush_staged`] or [`Self::commit`].
+    pub fn stage_scale_and_size(&mut self, logical: (f32, f32), scale: scale_machine::SurfaceScale) {
+        self.current_scale = scale.coerce_mode(self.state.scale.is_fractional());
+        self.staged.scale_and_size = Some((logical, self.current_scale));
+    }
+
     /// Synchronizes Wayland buffer scaling and viewport destination for `logical` at `scale`
     /// without committing (the caller's subsequent buffer presentation commits them atomically).
     ///
@@ -470,6 +500,7 @@ impl LayerSurface {
     /// `wl_surface.set_buffer_scale(1)` and updates `wp_viewport.set_destination(logical_w, logical_h)`.
     /// Otherwise falls back to integer `wl_surface.set_buffer_scale`.
     pub fn apply_scale_and_size(&mut self, logical: (f32, f32), scale: scale_machine::SurfaceScale) {
+        self.staged.scale_and_size = None;
         let resolved = scale.coerce_mode(self.state.scale.is_fractional());
         self.current_scale = resolved;
         for effect in scale_machine::step(&mut self.state.scale, scale_machine::Event::Apply { logical, scale: resolved }) {

@@ -11,6 +11,7 @@ use crate::edit::Key;
 #[doc(hidden)] pub mod query;
 #[doc(hidden)] pub mod set;
 #[doc(hidden)] pub mod sync;
+#[doc(hidden)] pub mod virtual_focus;
 #[doc(hidden)] pub mod virtual_group;
 
 #[doc(hidden)] pub use keys::FocusKeyOutcome;
@@ -122,6 +123,11 @@ const _: () = assert!(is_sorted_roles(&LANDMARK_ROLES) && is_sorted_roles(&PRESS
     /// what is behind that dialog out without letting shadowed rear dialogs block the front one.
     #[doc(hidden)] pub outer_non_menu_blocked: Option<Box<[bool]>>,
     #[doc(hidden)] pub has_window_modal: bool,
+    /// Live nodes exempt from modal isolation (built-in frame chrome or `El::modal_exempt`, plus
+    /// their non-hidden descendants and non-modal anchored/portaled overlays), or `None` when none exist.
+    #[doc(hidden)] pub exempt: Option<Box<[bool]>>,
+    /// Ascending indices in `exempt` qualifying as hit/drag surfaces during frame-0 opacity fades.
+    #[doc(hidden)] pub exempt_surface_nodes: Vec<usize>,
     /// `TreeState::nodes_gen` when this scope was built; mismatch falls back to full scan.
     #[doc(hidden)] pub nodes_gen: u64,
 }
@@ -148,8 +154,22 @@ const _: () = assert!(is_sorted_roles(&LANDMARK_ROLES) && is_sorted_roles(&PRESS
     .take(len)
 }
 
+/// `El::focusable`, or under `Cx::web_focus` a pressable control that didn't opt out.
+pub(crate) fn node_takes_focus(n: &Node, web_focus: bool) -> bool {
+    if n.focus.disabled || n.focus.opt_out {
+        return false;
+    }
+    n.focus.enabled
+        || n.native_view
+            .as_ref()
+            .is_some_and(crate::el::HostedNativeView::takes_tab_focus)
+        || (web_focus
+            && n.handlers.on_press.is_some()
+            && PRESSABLE_ROLES.binary_search(&n.role()).is_ok())
+}
+
 /// Whether node `i` in `nodes` is not inert and has positive opacity along its ancestor chain.
-fn node_visible(nodes: &[Node], i: usize) -> bool {
+pub(crate) fn node_visible(nodes: &[Node], i: usize) -> bool {
     #[cfg(any(test, feature = "test-helpers"))]
     note_ancestor_walk();
     let Some(n) = nodes.get(i) else { return false };
@@ -167,13 +187,14 @@ fn node_visible(nodes: &[Node], i: usize) -> bool {
 }
 
 /// Whether node `i` in `nodes` has a non-zero laid-out box.
-fn node_sized(nodes: &[Node], i: usize) -> bool {
-    nodes[i].local.w > 0.0 && nodes[i].local.h > 0.0
+pub(crate) fn node_sized(nodes: &[Node], geom: types::NodeGeom<'_>, i: usize) -> bool {
+    let (w, h) = geom.size(&nodes[i]);
+    w > 0.0 && h > 0.0
 }
 
 /// Whether node `i` in `nodes` is visible and has a non-zero laid-out box.
-fn node_shown(nodes: &[Node], i: usize) -> bool {
-    node_sized(nodes, i) && node_visible(nodes, i)
+fn node_shown(nodes: &[Node], geom: types::NodeGeom<'_>, i: usize) -> bool {
+    node_sized(nodes, geom, i) && node_visible(nodes, i)
 }
 
 /// Whether `ev` navigates (Tab, an arrow, Home, End, Page Up or Page Down, unmodified but for
@@ -207,7 +228,9 @@ fn input_needs_sync(input: &crate::el::InputSpec, focused: bool, sync_single_lin
 /// Returns `None` when a fallible edit lens declines (target `TextEdit` is gone).
 fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut crate::cold::SharedBox<crate::el::TextSpec>>, states: crate::states::States<'_>, focused: bool, select_all: bool) -> Option<bool> {
     let Some(access) = &input.access else {
-        input.edit.focused = focused;
+        if input.edit.focused != focused {
+            input.edit.focused = focused;
+        }
         if select_all && !input.edit.is_composing() {
             let len = input.edit.text.len();
             if input.edit.anchor != 0 || input.edit.focus != len || input.edit.secondary_carets().next().is_some() {
@@ -267,13 +290,13 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
         }
         // Drop the previous copy whole so `TextEdit::drop` wipes its buffer instead of freeing
         // old bytes unwiped on growth or leaving them in spare capacity on shrink/clear.
-        input.edit = edit.clone();
-    } else {
+        input.edit = crate::cold::SharedBox::new(edit.clone());
+    } else if input.is_edit_unique() {
         // Into the copy's own buffer: a long draft's field is copied without a new allocation, and
         // without wiping the old one.
         let mut text = std::mem::take(&mut input.edit.text);
         let kept = std::mem::take(&mut edit.text);
-        input.edit = edit.clone();
+        *input.edit = edit.clone();
         edit.text = kept;
         if text != edit.text {
             if let Some(spec) = text_spec.filter(|t| t.is_input_plain_content()) {
@@ -296,6 +319,16 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
             spec.set_input_plain_content(false);
         }
         input.edit.text = text;
+    } else {
+        if let Some(spec) = text_spec.filter(|t| t.is_input_plain_content())
+            && (input.edit.text != edit.text || !edit.is_direct_display())
+        {
+            spec.content = crate::el::TextStr::from(input.edit.text.as_str());
+            spec.set_input_plain_content(false);
+        }
+        // Detach directly from the live model instead of calling `Rc::make_mut` on the shared
+        // snapshot and immediately overwriting it.
+        input.edit = crate::cold::SharedBox::new(edit.clone());
     }
     Some(changed)
 }
@@ -332,6 +365,24 @@ fn is_window_caption(nodes: &[Node], n: &Node) -> bool {
     ancestor_indices(nodes, Some(candidate)).any(|k| k == root)
 }
 
+/// Like [`is_menu_modal_node`], walking `SlotTopo` direct children when `input_indices` is fresh.
+#[inline]
+pub(super) fn is_menu_modal_in(tree: &types::TreeState, i: usize) -> bool {
+    if tree.fresh_input_indices().is_none() {
+        return is_menu_modal_node(&tree.nodes, i);
+    }
+    let Some(node) = tree.get_node(i) else { return false };
+    let role = node.role();
+    if role == "menu" { return true; }
+    if matches!(role, "dialog" | "alertdialog" | "listbox") { return false; }
+    let i_present = tree.is_present(i);
+    tree.children(i).any(|j| {
+        !(i_present && tree.is_exiting(j))
+            && tree.node(j).role() == "menu"
+            && !tree.node(j).handlers.get().is_some_and(|h| h.modal.is_some())
+    })
+}
+
 /// Whether node `n` matches a modal scope selector `key` (key, path, or keyed suffix).
 #[doc(hidden)] pub fn matches_scope_key(n: &Node, key: &str, has_slash: bool) -> bool {
     n.named(key)
@@ -342,12 +393,13 @@ fn is_window_caption(nodes: &[Node], n: &Node) -> bool {
 /// Resolves `El::modal_scope(key)` for modal `modal` to a live container outside `modal`'s
 /// subtree: nearest enclosing ancestor of `modal` first, then nearest enclosing ancestor of its
 /// `above` anchor chain, then the first live match in tree order.
+#[inline(never)]
 fn resolve_modal_host(
     nodes: &[Node],
     modal: usize,
     key: &str,
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
+    is_exiting: &dyn Fn(usize) -> bool,
+    is_unmounted: &dyn Fn(usize) -> bool,
 ) -> Option<usize> {
     if key.is_empty() { return None; }
     let has_slash = key.contains('/');
@@ -370,7 +422,7 @@ fn resolve_modal_host(
                     && n.key.as_deref() == Some(key))
                 .then_some(j)
             })
-        }).or_else(|| portal_owner_in(nodes, cur, is_exiting, is_unmounted));
+        }).or_else(|| portal_owner_in_dyn(nodes, cur, is_exiting, is_unmounted));
         let Some(anchor) = next else { break };
         if let Some(j) = ancestor_indices(nodes, Some(anchor)).find(|&j| ok(j)) {
             return Some(j);
@@ -389,11 +441,22 @@ fn anchor_scope_key(n: &Node) -> Option<&str> {
 }
 
 /// Nearest enclosing [`El::portal`](crate::El::portal) root's live logical owner outside `cur`.
+#[inline]
 #[doc(hidden)] pub fn portal_owner_in(
     nodes: &[Node],
     cur: usize,
     is_exiting: &impl Fn(usize) -> bool,
     is_unmounted: &impl Fn(usize) -> bool,
+) -> Option<usize> {
+    portal_owner_in_dyn(nodes, cur, is_exiting, is_unmounted)
+}
+
+#[inline(never)]
+fn portal_owner_in_dyn(
+    nodes: &[Node],
+    cur: usize,
+    is_exiting: &dyn Fn(usize) -> bool,
+    is_unmounted: &dyn Fn(usize) -> bool,
 ) -> Option<usize> {
     for a in ancestor_indices(nodes, Some(cur)) {
         if let Some(owner) = nodes[a].portal_owner_path() {
@@ -409,19 +472,20 @@ fn anchor_scope_key(n: &Node) -> Option<&str> {
 
 /// Whether `candidate` is logically inside `outer` via physical ancestry, portal ownership, or
 /// anchor chains (bounded by `MAX_ANCHOR_CHAIN`).
+#[inline(never)]
 fn modal_logically_inside(
     nodes: &[Node],
     candidate: usize,
     outer: usize,
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
+    is_exiting: &dyn Fn(usize) -> bool,
+    is_unmounted: &dyn Fn(usize) -> bool,
 ) -> bool {
     let mut cur = candidate;
     for _ in 0..crate::runtime::anchor::MAX_ANCHOR_CHAIN {
         if node_in_subtree(nodes, cur, outer) {
             return true;
         }
-        let next = portal_owner_in(nodes, cur, is_exiting, is_unmounted).or_else(|| {
+        let next = portal_owner_in_dyn(nodes, cur, is_exiting, is_unmounted).or_else(|| {
             anchor_scope_key(&nodes[cur]).and_then(|key| {
                 nodes.iter().enumerate().find_map(|(j, n)| {
                     (j != cur && !node_in_subtree(nodes, j, cur) && !is_exiting(j) && !is_unmounted(j)
@@ -441,13 +505,14 @@ fn modal_logically_inside(
 /// modal portaled from inside `current` always tops `current` even when its `OverlayTarget`
 /// precedes `current` in tree order), then higher presented paint order (never `EscapeBand`,
 /// which governs Escape dismissal order only).
+#[inline(never)]
 fn modal_beats(
     nodes: &[Node],
     candidate: usize,
     current: usize,
-    paint_pos: &impl Fn(usize) -> usize,
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
+    paint_pos: &dyn Fn(usize) -> usize,
+    is_exiting: &dyn Fn(usize) -> bool,
+    is_unmounted: &dyn Fn(usize) -> bool,
 ) -> bool {
     let cand_in_cur = modal_logically_inside(nodes, candidate, current, is_exiting, is_unmounted);
     let cur_in_cand = modal_logically_inside(nodes, current, candidate, is_exiting, is_unmounted);
@@ -461,12 +526,13 @@ fn modal_beats(
 }
 
 /// Selects the topmost whole-window modal using [`modal_beats`] (logical nesting, then paint order).
+#[inline(never)]
 fn pick_top_window_modal(
     nodes: &[Node],
     all: &[(usize, Option<usize>)],
-    paint_pos: &impl Fn(usize) -> usize,
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
+    paint_pos: &dyn Fn(usize) -> usize,
+    is_exiting: &dyn Fn(usize) -> bool,
+    is_unmounted: &dyn Fn(usize) -> bool,
 ) -> Option<usize> {
     let mut best: Option<usize> = None;
     for &(idx, host) in all {
@@ -480,59 +546,8 @@ fn pick_top_window_modal(
     best
 }
 
-/// Builds the live-surface mask for modal `index`: itself, its descendants, transitive anchored
-/// or portaled overlays, and window captions.
-fn build_own_mask(
-    nodes: &[Node],
-    index: usize,
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
-) -> Vec<bool> {
-    let mut own: Vec<bool> = nodes.iter().enumerate().map(|(i, n)| i == index || is_window_caption(nodes, n)).collect();
-    loop {
-        let mut changed = false;
-        for (i, n) in nodes.iter().enumerate() {
-            if own[i] || n.hidden() || is_exiting(i) || is_unmounted(i) { continue; }
-            let parent_inside = n.parent().is_some_and(|p| own[p]);
-            let anchor_inside = anchor_scope_key(n).is_some_and(|key| nodes.iter().enumerate()
-                .any(|(j, anchor)| anchor.key.as_deref() == Some(key) && own[j]));
-            let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| nodes.iter().enumerate()
-                .any(|(j, cand)| own[j] && cand.path == owner));
-            if parent_inside || anchor_inside || portal_owner_inside { own[i] = true; changed = true; }
-        }
-        if !changed { break; }
-    }
-    own
-}
-
-/// Builds the isolated host mask for `host` excluding `own` (and window captions): `host`, its
-/// descendants not in `own`, and transitive overlays anchored or portaled inside `host` outside `own`.
-fn build_host_mask(
-    nodes: &[Node],
-    host: usize,
-    own: &[bool],
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
-) -> Vec<bool> {
-    let mut mask = vec![false; nodes.len()];
-    if !own[host] && !is_window_caption(nodes, &nodes[host]) {
-        mask[host] = true;
-    }
-    loop {
-        let mut changed = false;
-        for (i, n) in nodes.iter().enumerate() {
-            if mask[i] || own[i] || n.hidden() || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
-            let parent_inside = n.parent().is_some_and(|p| mask[p]);
-            let anchor_inside = anchor_scope_key(n).is_some_and(|key| nodes.iter().enumerate()
-                .any(|(j, anchor)| anchor.key.as_deref() == Some(key) && mask[j]));
-            let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| nodes.iter().enumerate()
-                .any(|(j, cand)| mask[j] && cand.path == owner));
-            if parent_inside || anchor_inside || portal_owner_inside { mask[i] = true; changed = true; }
-        }
-        if !changed { break; }
-    }
-    mask
-}
+pub(crate) use query::is_modal_exempt_surface;
+use query::{build_exempt_mask, build_host_mask, build_own_mask};
 
 fn collect_surface_nodes(nodes: &[Node], index: usize, own: &[bool]) -> Vec<usize> {
     let mut out = Vec::new();
@@ -570,6 +585,7 @@ impl ModalScope {
         }
     }
 
+    #[inline]
     fn build(
         nodes: &[Node],
         nodes_gen: u64,
@@ -577,42 +593,71 @@ impl ModalScope {
         is_exiting: impl Fn(usize) -> bool,
         is_unmounted: impl Fn(usize) -> bool,
     ) -> Option<Self> {
-        Self::build_from(nodes, nodes_gen, 0..nodes.len(), paint_order, is_exiting, is_unmounted)
+        Self::build_from_dyn(nodes, nodes_gen, &mut (0..nodes.len()), paint_order, &is_exiting, &is_unmounted)
     }
 
+    #[inline]
     fn build_from(
         nodes: &[Node],
         nodes_gen: u64,
-        candidates: impl Iterator<Item = usize>,
+        mut candidates: impl Iterator<Item = usize>,
         paint_order: &[u32],
         is_exiting: impl Fn(usize) -> bool,
         is_unmounted: impl Fn(usize) -> bool,
+    ) -> Option<Self> {
+        Self::build_from_dyn(nodes, nodes_gen, &mut candidates, paint_order, &is_exiting, &is_unmounted)
+    }
+
+    #[inline(never)]
+    fn build_from_dyn(
+        nodes: &[Node],
+        nodes_gen: u64,
+        candidates: &mut dyn Iterator<Item = usize>,
+        paint_order: &[u32],
+        is_exiting: &dyn Fn(usize) -> bool,
+        is_unmounted: &dyn Fn(usize) -> bool,
     ) -> Option<Self> {
         let mut all: Vec<(usize, Option<usize>)> = Vec::new();
         for i in candidates {
             if nodes[i].hidden() || is_exiting(i) || is_unmounted(i) { continue; }
             let Some(m) = nodes[i].handlers.get().and_then(|h| h.modal.as_ref()) else { continue };
-            let host = m.scope.as_deref().and_then(|k| resolve_modal_host(nodes, i, k, &is_exiting, &is_unmounted));
+            let host = m.scope.as_deref().and_then(|k| resolve_modal_host(nodes, i, k, is_exiting, is_unmounted));
             all.push((i, host));
         }
         if all.is_empty() { return None; }
-        let paint_ranks: Vec<(usize, usize)> = if all.len() >= 2 && !paint_order.is_empty() {
-            all.iter()
-                .map(|&(idx, _)| (idx, paint_order.iter().position(|&p| p as usize == idx).unwrap_or(idx)))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut paint_ranks: HashMap<usize, usize> = HashMap::default();
+        if all.len() >= 2 && !paint_order.is_empty() {
+            paint_ranks.reserve(all.len());
+            for &(idx, _) in &all {
+                paint_ranks.entry(idx).or_insert(usize::MAX);
+            }
+            let mut remaining = paint_ranks.len();
+            for (pos, &p) in paint_order.iter().enumerate() {
+                if let Some(slot) = paint_ranks.get_mut(&(p as usize))
+                    && *slot == usize::MAX
+                {
+                    *slot = pos;
+                    remaining -= 1;
+                    if remaining == 0 { break; }
+                }
+            }
+        }
         let paint_pos = |idx: usize| -> usize {
-            paint_ranks.iter().find(|&&(k, _)| k == idx).map_or(idx, |&(_, pos)| pos)
+            paint_ranks.get(&idx).copied().filter(|&pos| pos != usize::MAX).unwrap_or(idx)
         };
-        let window_modal = pick_top_window_modal(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
+        let window_modal = pick_top_window_modal(nodes, &all, &paint_pos, is_exiting, is_unmounted);
         let by_host = query::resolve_modals_by_host(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
+        let exempt = build_exempt_mask(nodes, &is_exiting, &is_unmounted);
         let mut layers = Vec::with_capacity(usize::from(window_modal.is_some()) + by_host.len());
         let (mut members, has_window_modal) = if let Some(w) = window_modal {
-            let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
+            let own = build_own_mask(nodes, w, exempt.as_deref(), &is_exiting, &is_unmounted);
             let surface_nodes = collect_surface_nodes(nodes, w, &own);
-            let members = own.clone();
+            let mut members = own.clone();
+            if let Some(ex) = exempt.as_deref() {
+                for (slot, &keep) in members.iter_mut().zip(ex.iter()) {
+                    if keep { *slot = true; }
+                }
+            }
             layers.push(ActiveModal {
                 index: w,
                 host: None,
@@ -628,8 +673,8 @@ impl ModalScope {
         };
         for (h, m) in by_host {
             if !members[h] || !members[m] { continue; }
-            let own = build_own_mask(nodes, m, &is_exiting, &is_unmounted);
-            let host_nodes = build_host_mask(nodes, h, &own, &is_exiting, &is_unmounted);
+            let own = build_own_mask(nodes, m, exempt.as_deref(), &is_exiting, &is_unmounted);
+            let host_nodes = build_host_mask(nodes, h, &own, exempt.as_deref(), &is_exiting, &is_unmounted);
             let surface_nodes = collect_surface_nodes(nodes, m, &own);
             let host_surface_nodes = collect_host_surface_nodes(nodes, h, &host_nodes);
             for (slot, &blocked) in members.iter_mut().zip(host_nodes.iter()) {
@@ -649,28 +694,34 @@ impl ModalScope {
             nodes,
             &all,
             &layers,
+            exempt.as_deref(),
             &paint_pos,
             &is_exiting,
             &is_unmounted,
         );
+        let exempt_surface_nodes = exempt.as_deref().map_or_else(Vec::new, |ex| {
+            nodes.iter().enumerate().filter_map(|(j, n)| (ex[j] && is_modal_exempt_surface(n)).then_some(j)).collect()
+        });
         Some(Self {
             layers,
             members: members.into_boxed_slice(),
             outer_non_menu_blocked,
             has_window_modal,
+            exempt: exempt.map(Vec::into_boxed_slice),
+            exempt_surface_nodes,
             nodes_gen,
         })
     }
 }
 
 /// `descendant` is `ancestor` or inside it along `/`-separated path segments.
-fn path_holds(ancestor: &str, descendant: &str) -> bool {
+pub(super) fn path_holds(ancestor: &str, descendant: &str) -> bool {
     !ancestor.is_empty()
         && descendant.strip_prefix(ancestor).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Yields `path` and each of its `/`-separated ancestor paths, innermost to outermost.
-fn ancestor_paths(mut path: &str) -> impl Iterator<Item = &str> {
+pub(super) fn ancestor_paths(mut path: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if path.is_empty() { return None; }
         let cur = path;
@@ -682,6 +733,21 @@ fn ancestor_paths(mut path: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Whether `path` matches `scope` under `ask`: `FocusAsk::FocusPath` matches only a canonical
+/// `/`-separated path prefix (never falling back to literal ancestor keys), while all other
+/// variants preserve `element_path::in_scope`'s literal ancestor-key matching.
+#[inline]
+pub(super) fn focus_scope_matches(path: &str, scope: &str, ask: crate::el::FocusAsk) -> bool {
+    if ask == crate::el::FocusAsk::FocusPath {
+        path == scope
+            || (path.len() > scope.len()
+                && path.starts_with(scope)
+                && path.as_bytes()[scope.len()] == b'/')
+    } else {
+        crate::runtime::element_path::in_scope(path, Some(scope))
+    }
+}
+
 /// The rescue's pick for [`RuntimeCore::focus_fallback`] and [`RuntimeCore::fallback_in_new`]:
 /// `scopes` are the containers that survived, nearest first, each with the end of its
 /// descendants' span (indices in document order; `at` lost focus). In each container, the next
@@ -689,6 +755,7 @@ fn ancestor_paths(mut path: &str) -> impl Iterator<Item = &str> {
 /// focus is handed only to Tab stops (`tab`) while any container out to the root has one; only
 /// then to any control (`any`). Anything else hands focus to any control. Focus that was in a
 /// roving group goes first to another of that group's items (`item`), whatever it was.
+// EG2-PR7A: pre-finalize_apply (called only from `focus_fallback` / `fallback_in_new`).
 fn rescue(lost_tab_stop: bool, at: usize, scopes: &[(usize, usize)], item: &dyn Fn(usize) -> Option<usize>, tab: &dyn Fn(usize) -> Option<usize>, any: &dyn Fn(usize) -> Option<usize>) -> Option<usize> {
     let pass = |ok: &dyn Fn(usize) -> Option<usize>| scopes.iter().find_map(|&(s, end)| {
         (at + 1..end).find_map(ok).or_else(|| (s + 1..at).rev().find_map(ok)).or_else(|| ok(s))
@@ -697,7 +764,7 @@ fn rescue(lost_tab_stop: bool, at: usize, scopes: &[(usize, usize)], item: &dyn 
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static ANCESTOR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FOCUS_INPUT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

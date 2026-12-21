@@ -10,7 +10,9 @@
 //!   to a live instance of the exact swapped executable `root\<exe>`.
 
 use std::ffi::OsString;
+use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::MetadataExt as _;
+use std::os::windows::io::AsRawHandle as _;
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -19,8 +21,12 @@ use std::time::Duration;
 
 use rune_core::handoff::{READY_DIR_ENV, without_relaunch_drops};
 use rune_core::time::now;
-use rune_win32::Win32::Foundation::{HWND, LPARAM};
+use rune_win32::Win32::Foundation::{
+    HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_FAILED, WAIT_OBJECT_0,
+};
+use rune_win32::Win32::Graphics::Dwm::{DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DwmGetWindowAttribute};
 use rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use rune_win32::Win32::System::Threading::WaitForMultipleObjects;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetClassNameW, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
 };
@@ -41,6 +47,50 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
+const READY_WAIT_CAP_MS: u32 = 50;
+const READY_WAIT_FALLBACK_MS: u32 = 15;
+
+#[allow(unsafe_code)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FindFirstChangeNotificationW(
+        path_name: *const u16,
+        watch_subtree: BOOL,
+        notify_filter: u32,
+    ) -> HANDLE;
+    fn FindNextChangeNotification(change_handle: HANDLE) -> BOOL;
+    fn FindCloseChangeNotification(change_handle: HANDLE) -> BOOL;
+}
+
+struct DirChangeGuard(HANDLE);
+
+impl DirChangeGuard {
+    #[allow(unsafe_code)]
+    fn open(dir: &Path) -> Option<Self> {
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path alive for the call; `Drop` closes it.
+        let handle =
+            unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME) };
+        (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(Self(handle))
+    }
+
+    #[allow(unsafe_code)]
+    fn arm_next(&mut self) -> bool {
+        // SAFETY: `self.0` is an owned live handle from `FindFirstChangeNotificationW`.
+        unsafe { FindNextChangeNotification(self.0) != 0 }
+    }
+}
+
+impl Drop for DirChangeGuard {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned live change-notification handle closed once on drop.
+        unsafe {
+            let _ = FindCloseChangeNotification(self.0);
+        }
+    }
+}
 
 static READY_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -69,6 +119,37 @@ pub fn hand_off_staged(
     sha256: &str,
     relaunch: bool,
     relaunch_args: &[OsString],
+) -> Result<Child, String> {
+    hand_off_staged_with_telemetry(
+        root,
+        staged_dir,
+        updates,
+        exe_name,
+        companion_dll,
+        helper_prefix,
+        version,
+        sha256,
+        relaunch,
+        relaunch_args,
+        crate::apply::handoff_click_epoch_us(relaunch),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hand_off_staged_with_telemetry(
+    root: &Path,
+    staged_dir: &Path,
+    updates: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    helper_prefix: &str,
+    version: &str,
+    sha256: &str,
+    relaunch: bool,
+    relaunch_args: &[OsString],
+    click_epoch_us: Option<u64>,
+    verify_quick_us: Option<u64>,
 ) -> Result<Child, String> {
     rune_core::marks::mark("update.handoff.start");
     if rune_core::handoff::is_inside_install_dir(updates, root) {
@@ -128,6 +209,7 @@ pub fn hand_off_staged(
     if let Some(dll_name) = companion_dll {
         cmd.env(COMPANION_DLL_ENV, dll_name);
     }
+    crate::apply::set_telemetry_env(&mut cmd, click_epoch_us, verify_quick_us);
     #[cfg(any(test, feature = "test-hooks"))]
     {
         if let Some(key) = std::env::var_os(TEST_UNINSTALL_KEY_ENV).filter(|v| !v.is_empty()) {
@@ -204,18 +286,21 @@ pub(super) fn prepare_ready_dir(updates: &Path) -> Result<ReadyDirGuard, String>
     ))
 }
 
-pub(super) fn spawn_app(
+pub(super) struct ReadyOutcome {
+    pub(super) launched_via: &'static str,
+    pub(super) source: String,
+}
+
+fn build_spawn_app_command(
     args: &WindowsApplyArgs,
     ready_dir: Option<&Path>,
-    log: &ApplyLog,
-) -> Result<Child, String> {
+) -> (PathBuf, Command) {
     let exe = args.root.join(&args.exe);
     let cwd = if args.cwd.is_dir() {
         &args.cwd
     } else {
         &args.root
     };
-    let began = now();
     let mut cmd = Command::new(&exe);
     cmd.args(without_relaunch_drops(args.rest.clone()))
         .current_dir(cwd)
@@ -228,6 +313,17 @@ pub(super) fn spawn_app(
     } else {
         cmd.env_remove(READY_DIR_ENV);
     }
+    crate::apply::set_telemetry_env(&mut cmd, None, None);
+    (exe, cmd)
+}
+
+pub(super) fn spawn_app(
+    args: &WindowsApplyArgs,
+    ready_dir: Option<&Path>,
+    log: &ApplyLog,
+) -> Result<(Child, u64), String> {
+    let (exe, mut cmd) = build_spawn_app_command(args, ready_dir);
+    let began = now();
     let child = cmd
         .spawn()
         .map_err(|e| format!("couldn't start {}: {e}", exe.display()))?;
@@ -237,7 +333,7 @@ pub(super) fn spawn_app(
         exe.display(),
         child.id()
     ));
-    Ok(child)
+    Ok((child, u64::try_from(elapsed_us).unwrap_or(u64::MAX)))
 }
 
 pub(crate) fn reopen_and_record_failure(
@@ -273,24 +369,41 @@ pub(super) fn wait_new_ready(
     ready_dir: &Path,
     expected_exe: &Path,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<ReadyOutcome, String> {
     let pid = child.id();
     let pid_suffix = format!(".{pid}");
     let began = now();
+    // Arm the directory watch before the first scan so a receipt written concurrently cannot be
+    // missed between `read_ready_receipt_source` and `WaitForMultipleObjects`.
+    let mut dir_watch = DirChangeGuard::open(ready_dir);
+    let receipt_ok = |source| ReadyOutcome {
+        launched_via: "ready_receipt",
+        source,
+    };
+    let window_ok = || ReadyOutcome {
+        launched_via: "visible_window",
+        source: "unknown".to_owned(),
+    };
     loop {
-        if has_ready_receipt(ready_dir, &pid_suffix) || has_visible_top_level_window(pid) {
-            return Ok(());
+        if let Some(source) = read_ready_receipt_source(ready_dir, &pid_suffix) {
+            return Ok(receipt_ok(source));
+        }
+        if has_visible_top_level_window(pid) {
+            return Ok(window_ok());
         }
         match child.try_wait() {
             Ok(Some(status)) => {
                 // Re-check once after exit in case the receipt landed right before termination.
-                if has_ready_receipt(ready_dir, &pid_suffix) {
-                    return Ok(());
+                if let Some(source) = read_ready_receipt_source(ready_dir, &pid_suffix) {
+                    return Ok(receipt_ok(source));
                 }
                 // `single_instance` exit-0 forward: a racing primary instance of the exact swapped
                 // executable (`root\<exe>`) took ownership of the handoff.
                 if status.success() && has_running_exe(expected_exe) {
-                    return Ok(());
+                    return Ok(ReadyOutcome {
+                        launched_via: "single_instance",
+                        source: "unknown".to_owned(),
+                    });
                 }
                 return Err(format!(
                     "replacement exited with {status} before signaling ready"
@@ -299,16 +412,54 @@ pub(super) fn wait_new_ready(
             Ok(None) => {}
             Err(e) => return Err(format!("checking replacement status: {e}")),
         }
-        if now().saturating_duration_since(began) >= timeout {
-            if has_ready_receipt(ready_dir, &pid_suffix) || has_visible_top_level_window(pid) {
-                return Ok(());
+        let remaining = timeout.saturating_sub(now().saturating_duration_since(began));
+        if remaining.is_zero() {
+            if let Some(source) = read_ready_receipt_source(ready_dir, &pid_suffix) {
+                return Ok(receipt_ok(source));
+            }
+            if has_visible_top_level_window(pid) {
+                return Ok(window_ok());
             }
             return Err(format!(
                 "replacement did not signal ready within {} ms",
                 timeout.as_millis()
             ));
         }
-        std::thread::sleep(Duration::from_millis(15));
+        let cap_ms = if dir_watch.is_some() {
+            READY_WAIT_CAP_MS
+        } else {
+            READY_WAIT_FALLBACK_MS
+        };
+        let wait_ms = u32::try_from(remaining.as_millis().min(u128::from(cap_ms)))
+            .unwrap_or(cap_ms)
+            .max(1);
+        wait_for_child_or_dir(child.as_raw_handle(), &mut dir_watch, wait_ms);
+    }
+}
+
+#[allow(unsafe_code)]
+fn wait_for_child_or_dir(
+    child_handle: HANDLE,
+    dir_watch: &mut Option<DirChangeGuard>,
+    wait_ms: u32,
+) {
+    let (handles, count) = match dir_watch.as_ref() {
+        Some(watch) => ([child_handle, watch.0], 2u32),
+        None => ([child_handle, core::ptr::null_mut()], 1u32),
+    };
+    // SAFETY: `child_handle` belongs to the live `Child`, and `watch.0` (when `count == 2`)
+    // belongs to the live `DirChangeGuard`.
+    let res = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_ms) };
+    if count == 2
+        && res == WAIT_OBJECT_0 + 1
+        && let Some(watch) = dir_watch.as_mut()
+        && !watch.arm_next()
+    {
+        *dir_watch = None;
+    } else if res == WAIT_FAILED {
+        std::thread::sleep(Duration::from_millis(u64::from(
+            wait_ms.min(READY_WAIT_FALLBACK_MS),
+        )));
     }
 }
 
@@ -329,8 +480,23 @@ fn is_excluded_window_class(class: &str) -> bool {
         || class.eq_ignore_ascii_case("PseudoConsoleWindow")
 }
 
-/// Returns `true` if `target_pid` currently owns any visible unowned non-console top-level Win32
-/// window.
+#[allow(unsafe_code)]
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `DWMWA_CLOAKED` writes one `u32` into `cloaked`.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    hr >= 0 && (cloaked & !DWM_CLOAKED_SHELL) != 0
+}
+
+/// Returns `true` if `target_pid` currently owns any visible, uncloaked, unowned, non-console
+/// top-level Win32 window.
 ///
 /// Ensures `v2 -> v1` downgrades (where an older `v1` binary never writes `$RUNE_READY_DIR`) are
 /// recognized as healthy once their main window becomes visible, while excluding console windows.
@@ -350,6 +516,7 @@ pub(crate) fn has_visible_top_level_window(target_pid: u32) -> bool {
             if pid == walk.target_pid
                 && IsWindowVisible(hwnd) != 0
                 && GetWindow(hwnd, GW_OWNER).is_null()
+                && !is_window_cloaked(hwnd)
             {
                 let mut class_buf = [0u16; 128];
                 let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
@@ -376,14 +543,24 @@ pub(crate) fn has_visible_top_level_window(target_pid: u32) -> bool {
     walk.found
 }
 
-fn has_ready_receipt(dir: &Path, pid_suffix: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|e| {
-        let name = e.file_name().to_string_lossy().into_owned();
-        !name.starts_with('.') && name.ends_with(pid_suffix) && e.path().is_file()
-    })
+pub(crate) fn read_ready_receipt_source(dir: &Path, pid_suffix: &str) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if !name.starts_with('.') && name.ends_with(pid_suffix) && path.is_file() {
+            let source = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| {
+                    let doc = rune_json::parse(text.trim()).ok()?;
+                    let src = doc.root().get("source")?.as_str()?;
+                    (!src.is_empty()).then(|| src.to_owned())
+                })
+                .unwrap_or_else(|| "unknown".to_owned());
+            return Some(source);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -416,6 +593,82 @@ mod tests {
         assert!(is_excluded_window_class("PseudoConsoleWindow"));
         assert!(!is_excluded_window_class("RuneWindow"));
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn spawn_app_command_scrubs_telemetry_env_vars() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        use crate::apply::{CLICK_EPOCH_US_ENV, VERIFY_QUICK_US_ENV, WindowsApplyArgs};
+
+        let args = WindowsApplyArgs {
+            root: PathBuf::from("."),
+            exe: "app.exe".to_owned(),
+            ..WindowsApplyArgs::default()
+        };
+        let (_exe, cmd) = super::build_spawn_app_command(&args, None);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new(CLICK_EPOCH_US_ENV), None)));
+        assert!(envs.contains(&(OsStr::new(VERIFY_QUICK_US_ENV), None)));
+        assert!(envs.contains(&(OsStr::new(super::READY_DIR_ENV), None)));
+        assert_eq!(crate::apply::handoff_click_epoch_us(false), None);
+    }
+
+    #[test]
+    fn wait_new_ready_wakes_on_receipt_and_releases_watch() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!(
+            "rune-update-wait-ready-unit-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&root).ok();
+        let ready_dir = root.join("ready");
+        std::fs::create_dir_all(&ready_dir).unwrap();
+
+        let mut child = Command::new("findstr")
+            .arg("^$")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(super::CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn waiting child");
+        let pid = child.id();
+        let ready_bg = ready_dir.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let receipt =
+                rune_core::handoff::ReadyReceipt::new(pid, "com.example.ready", 12, "2.0.0");
+            receipt
+                .write_in_with_source(Some(ready_bg.as_os_str()), Some("presented"))
+                .unwrap()
+                .unwrap();
+        });
+
+        let began = rune_core::time::now();
+        let outcome = super::wait_new_ready(
+            &mut child,
+            &ready_dir,
+            &root.join("missing.exe"),
+            Duration::from_secs(5),
+        )
+        .expect("ready receipt must wake wait_new_ready");
+        let elapsed = rune_core::time::now().saturating_duration_since(began);
+
+        writer.join().unwrap();
+        child.kill().ok();
+        child.wait().ok();
+
+        assert_eq!(outcome.launched_via, "ready_receipt");
+        assert_eq!(outcome.source, "presented");
+        assert!(elapsed < Duration::from_secs(2), "slow wake: {elapsed:?}");
+        // Removing `ready_dir` immediately fails on Windows if `FindCloseChangeNotification` leaked.
+        std::fs::remove_dir_all(&ready_dir).expect("watch handle must be closed on return");
         std::fs::remove_dir_all(&root).ok();
     }
 }

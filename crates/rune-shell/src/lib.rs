@@ -27,11 +27,6 @@ pub(crate) use rune_host::*;
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 pub(crate) mod aurora_intent;
 pub mod clipboard;
-#[cfg(feature = "desktop-shell")]
-pub mod credentials;
-#[cfg(not(feature = "desktop-shell"))]
-#[path = "desktop_shell_stubs/credentials.rs"]
-#[doc(hidden)]
 pub mod credentials;
 #[cfg(feature = "desktop-shell")]
 pub mod desktop_pointer;

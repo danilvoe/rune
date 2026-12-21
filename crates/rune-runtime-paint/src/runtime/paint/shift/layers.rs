@@ -2,7 +2,7 @@
 //! and overlay-hit verification helpers split from `shift.rs` so `PaintKeep::shift` stays compact
 //! and shares identical rules with `loop_step` rigid scroll patching.
 
-use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END};
+use crate::render::{Instance, Kind};
 #[cfg(debug_assertions)]
 use crate::runtime::paint::inh::{Inh, InhCold};
 #[cfg(debug_assertions)]
@@ -25,10 +25,10 @@ use super::{INNER_HOVER, SELF_LAYER, ShiftMode, ShiftRec, shift_hit};
 /// Shifts a single instance while tracking nested isolated `KIND_LAYER` / `KIND_LAYER_END` scope
 /// depth so sentinel `KIND_LAYER_END` records stay zeroed, `NO_CLIP` edges inside inner layers
 /// remain open, and finite inner clips shift alongside geometry.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn shift_instance_at_depth(q: &mut Instance, plan: &ShiftPlan, layer_depth: &mut u32) {
-    let kind = q.params[1];
-    if kind == KIND_LAYER_END {
+    let kind = q.kind();
+    if kind == Some(Kind::LayerEnd) {
         *layer_depth = layer_depth.saturating_sub(1);
         return;
     }
@@ -49,7 +49,7 @@ use super::{INNER_HOVER, SELF_LAYER, ShiftMode, ShiftRec, shift_hit};
     } else if (plan.flags & INNER_CLIP) != 0 {
         shift_outer_or_inner_clip(&mut q.clip, plan.outer_paint_clip, plan.shift_x, plan.shift_y);
     }
-    if kind == KIND_LAYER {
+    if kind == Some(Kind::Layer) {
         *layer_depth += 1;
     }
 }
@@ -80,9 +80,26 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
     }
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
+rune_core::tls::thread_local! {
+    static SHIFT_INSTANCES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn reset_shift_instances_calls() {
+    SHIFT_INSTANCES_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn shift_instances_calls() -> usize {
+    SHIFT_INSTANCES_CALLS.with(std::cell::Cell::get)
+}
+
 /// Shifts a contiguous subtree instance slice in place.
 #[inline]
 #[doc(hidden)] pub fn shift_instances(instances: &mut [Instance], plan: &ShiftPlan) {
+    #[cfg(any(test, feature = "test-helpers"))]
+    SHIFT_INSTANCES_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     let mut layer_depth = 0u32;
     for q in instances {
         shift_instance_at_depth(q, plan, &mut layer_depth);
@@ -105,8 +122,8 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
     }
     let mut layer_depth = 0u32;
     for q in instances {
-        let kind = q.params[1];
-        if kind == KIND_LAYER_END {
+        let kind = q.kind();
+        if kind == Some(Kind::LayerEnd) {
             layer_depth = layer_depth.saturating_sub(1);
             continue;
         }
@@ -116,7 +133,7 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
         } else if has_inner_clip {
             shift_outer_or_inner_clip(&mut q.clip, outer_paint_clip, shift_x, shift_y);
         }
-        if kind == KIND_LAYER {
+        if kind == Some(Kind::Layer) {
             layer_depth += 1;
         }
     }
@@ -146,7 +163,7 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
 /// (at or inside a node that opened an isolated `KIND_LAYER` within this shifted subtree),
 /// `paint_clip` was reset to `NO_CLIP` on layer open and never references the outer paint clip,
 /// so every finite edge shifts unconditionally via `shift_open_clip`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn patch_visible_inh_clips(
     clip: &mut [f32; 4],
     paint_clip: &mut [f32; 4],

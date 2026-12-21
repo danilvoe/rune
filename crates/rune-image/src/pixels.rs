@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 pub mod convert;
 mod dirty;
+mod encode;
 mod gpu_only;
 mod update;
 
@@ -162,7 +163,7 @@ pub(crate) struct FrameInner {
     image_state: std::sync::OnceLock<std::sync::Weak<crate::State>>,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static SUPPRESS_GPU_ONLY_NOTIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

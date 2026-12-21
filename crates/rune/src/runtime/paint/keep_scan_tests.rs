@@ -289,7 +289,7 @@ fn folded_layer_descendants_never_copy_independently_while_owner_stays_keepable(
 }
 
 #[test]
-fn follow_keeps_preserves_paint_keep_and_matches_fresh_paint() {
+fn follow_keeps_preserves_paint_keep_and_matches_fresh_paint() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{GrowthSpec, ScrollSpec, row};
 
     fn layout_view(grow: &f32, _: &mut Cx<f32>) -> El {
@@ -388,7 +388,7 @@ fn follow_keeps_preserves_paint_keep_and_matches_fresh_paint() {
 }
 
 #[test]
-fn set_paint_keep_copies_toggles_between_copy_and_verify_paths() {
+fn set_paint_keep_copies_toggles_between_copy_and_verify_paths() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{ScrollSpec, row};
 
     struct ToggleState {
@@ -766,8 +766,8 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
         let id1 = rt.core().tree.nodes[r1].id;
         let id2 = rt.core().tree.nodes[r2].id;
         let p3 = rt.core().tree.nodes[r3].path.to_string();
-        let p4 = rt.core().tree.nodes[r4].path.to_string();
-        let pvp = rt.core().tree.nodes[vp].path.to_string();
+        let p4 = rt.core().tree.nodes[r4].path.clone();
+        let pvp = rt.core().tree.nodes[vp].path.clone();
 
         rt.core_mut().motion.set_reveal_for_test(
             id0,

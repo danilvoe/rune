@@ -15,6 +15,8 @@
 };
 use super::*;
 
+#[path = "chunks.rs"]
+#[doc(hidden)] pub mod chunks;
 #[path = "stub/cycle.rs"]
 #[doc(hidden)] pub mod cycle;
 #[path = "stub/runtime.rs"]
@@ -29,6 +31,9 @@ use super::*;
 #[doc(hidden)] pub const RANGE_HELP: u8 = 1 << 3;
 #[doc(hidden)] pub const RANGE_DROP: u8 = 1 << 4;
 
+
+#[inline(always)]
+#[doc(hidden)] pub fn clear_kept_copy_chain(_nodes: &[Node], _recs: &mut [PaintRec], _start: usize) {}
 
 #[doc(hidden)] pub use crate::runtime::paint::state::NodeImage;
 
@@ -73,6 +78,8 @@ impl PaintRec {
     #[inline(always)]
     #[doc(hidden)] pub fn set_keep(&mut self, _keep: bool) {}
     #[inline(always)]
+    #[doc(hidden)] pub fn set_kept_copy(&mut self, _kept: bool) {}
+    #[inline(always)]
     #[doc(hidden)] pub fn has_marker(self) -> bool {
         false
     }
@@ -84,12 +91,14 @@ impl PaintRec {
     #[doc(hidden)] pub fn inst(self, _extras: &[[u32; 2]]) -> [u32; 2] {
         [0, 0]
     }
+    #[must_use]
     #[inline(always)]
     #[doc(hidden)] pub fn set_inst_end(
         &mut self,
         _extras: &mut Vec<[u32; 2]>,
         _new_end: u32,
-    ) {
+    ) -> bool {
+        false
     }
     #[inline(always)]
     #[doc(hidden)] pub fn shift_inst(
@@ -262,10 +271,15 @@ impl PaintKeep {
         self.frame_unshifted_hits = 0;
         self.frame_exec_path = crate::frame::stage::FrameExecPath::Unknown;
     }
+    /// Always increments `shape_spliced_frames`; only writes `ShapeSplice` when no built/diagnostic
+    /// path claimed the frame (post-step `repaint_dirty_versioned_shapes` runs after `finish_frame_telemetry`).
     #[inline]
     #[doc(hidden)] pub fn record_shape_splice(&mut self) {
+        use crate::frame::stage::FrameExecPath as P;
         self.stats.shape_spliced_frames = self.stats.shape_spliced_frames.saturating_add(1);
-        self.frame_exec_path = crate::frame::stage::FrameExecPath::ShapeSplice;
+        if matches!(self.frame_exec_path, P::Unknown | P::IdlePaintSkip) {
+            self.frame_exec_path = P::ShapeSplice;
+        }
     }
     #[inline]
     #[doc(hidden)] pub fn record_double_build_shape(&mut self) {
@@ -308,6 +322,7 @@ impl PaintKeep {
         None
     }
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn note_same_id_topo(
         &mut self,
         _prev_gen: u64,
@@ -317,6 +332,7 @@ impl PaintKeep {
         _skip_spans: &[crate::runtime::memo_reuse::CleanApplySpan],
         _reused: &[crate::runtime::memo_reuse::ReusedSpan],
         _virtual_lists: &[usize],
+        _live_nodes: &[usize],
         _text_fill_gen: u64,
     ) {
     }
@@ -347,6 +363,8 @@ impl PaintKeep {
     ) -> Option<usize> {
         None
     }
+    #[inline(always)]
+    #[doc(hidden)] pub fn invalidate_clean_inst_spans_from(&mut self, _from: usize) {}
     #[inline(always)]
     #[doc(hidden)] pub fn invalidate(&mut self) {
         self.off_once = true;

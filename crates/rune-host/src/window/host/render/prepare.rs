@@ -3,6 +3,16 @@
 
 use super::*;
 
+mod unfocused;
+#[doc(hidden)]
+pub use self::unfocused::UnfocusedQuietArm;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use self::unfocused::{
+    UnfocusedPartialCadenceProbe, UnfocusedQuietBlitProbe, prepare_unfocused_partial_cadence,
+    prepare_unfocused_synthetic_quiet_blit,
+};
+
 /// Whether the attached compositor may paint custom passes or effect slots on this frame.
 ///
 /// Mirrors `window::win32::resize_sync::frame::drag_target_exact`: when an attached compositor
@@ -13,6 +23,55 @@ use super::*;
 #[doc(hidden)] pub fn is_compositor_active(app: &dyn super::super::WindowApp) -> bool {
     app.has_compositor()
         && (app.compositor_draws_own() || app.rt().paint.has_compositor_markers())
+}
+
+#[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+struct PendingSpatialArm {
+    plan: damage::InlinePlan,
+    copy_target: crate::render::CopyRingTarget,
+    clear: [f32; 4],
+    copy_dst: bool,
+    suppressed_unfocused: bool,
+    allow_unfocused_quiet_blit: bool,
+    allow_unfocused_partial: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arm_window_part_damage(
+    l: &crate::window::surface::Win, gpu: &crate::render::Gpu, renderer: &mut crate::render::Renderer,
+    instances: &[crate::render::Instance], draw: &[[u32; 4]], present: damage::RectList<[i32; 4]>,
+    first_dirty_image: Option<usize>, clear: [f32; 4], size: (u32, u32), copy_dst: bool,
+    suppressed_unfocused: bool, allow_unfocused_quiet_blit: bool, allow_unfocused_partial: bool,
+) -> (Option<damage::RectList<[i32; 4]>>, Option<&'static str>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let unfocused_arm = if l.damage.synthetic_present && allow_unfocused_quiet_blit {
+        prepare_unfocused_synthetic_quiet_blit(renderer, &gpu.device, draw, clear, size, l.config.format, copy_dst, crate::time::now())
+    } else if suppressed_unfocused && allow_unfocused_partial && !l.damage.synthetic_present {
+        prepare_unfocused_partial_cadence(renderer, &gpu.device, draw, clear, size, l.config.format, copy_dst, crate::time::now())
+    } else {
+        UnfocusedQuietArm::NotApplicable
+    };
+    #[cfg(target_arch = "wasm32")]
+    let unfocused_arm = {
+        let _ = (suppressed_unfocused, allow_unfocused_quiet_blit, allow_unfocused_partial);
+        UnfocusedQuietArm::NotApplicable
+    };
+    match unfocused_arm {
+        UnfocusedQuietArm::ArmedDirectly => (Some(present), None),
+        UnfocusedQuietArm::Rejected(why) => (None, Some(why)),
+        UnfocusedQuietArm::NotApplicable => {
+            renderer.arm_damage_culled_with_synthetic(
+                &gpu.device, &gpu.queue, instances, draw, clear, size, l.config.format, copy_dst, l.damage.synthetic_present,
+            );
+            let first_dirty = match (first_dirty_image, renderer.core.first_changed_surface_before()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            renderer.note_armed_dirty_image(instances, first_dirty);
+            (Some(present), None)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -28,7 +87,7 @@ use super::*;
     let _upload = StageGuard::enter(FrameStage::Upload);
     host.app.rt_mut().frame.clear_default_ui_prepared();
     let (size, has_alpha) = match host.win.as_ref() {
-        Some(l) => ((l.config.width, l.config.height), l.alpha.is_some()),
+        Some(l) => ((l.config.width, l.config.height), l.has_offscreen_pass()),
         None => unreachable!("window lives across frame"),
     };
     let mut pose_plan = pose_plan;
@@ -38,9 +97,18 @@ use super::*;
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         unreachable!("window and gpu live across frame");
     };
-    let target_format = crate::window::blend_target(l.config.format, host.app.rt().srgb_blend());
+    crate::frame::encoded::begin_sampled_surfaces(&host.frame_reports, renderer);
+    let srgb_blend = host.app.rt().srgb_blend();
+    let swap_format = crate::window::blend_target(l.config.format, srgb_blend);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+    l.native.wayland_hdr10.resize(&gpu.device, size);
+    let target_format = l.composition_target_format(srgb_blend);
+    let view_format = (swap_format != l.config.format).then_some(swap_format);
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
+    let view = drawable.cached_view(view_format);
+    #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))))]
     let view = drawable.texture.create_view(&rune_gpu::TextureViewDescriptor {
-        format: (target_format != l.config.format).then_some(target_format),
+        format: view_format,
         ..Default::default()
     });
     // A client-side frame's rounded bottom corners: the content outside them is cleared off
@@ -101,10 +169,12 @@ use super::*;
     }
     // Pending image atlas writes: in-place slot updates route to partial damage; full-page uploads draw whole.
     let dirty_images = host.app.rt().images.dirty_images();
+    let had_spatial_nodes = renderer.has_active_spatial_nodes();
     let upload_paint = {
         let rt = host.app.rt_mut();
         #[cfg(all(target_os = "windows", feature = "media"))]
         let (fixed_alpha, mut layers_again) = (host.options.transparent, false);
+        renderer.set_edr_headroom(l.effective_edr_headroom(rt.edr_headroom().current));
         prepare_gpu_resources_with(renderer, gpu, rt, size, true, |renderer, rt| {
             // Playing clips on their own layer (`video_layer`): the surfaces this frame punches out.
             #[cfg(all(target_os = "windows", feature = "media"))]
@@ -136,7 +206,7 @@ use super::*;
         let proof = rt.upload_prefix_proof(looped.is_some());
         let upload_paint = rt.upload_baseline_paint(looped.is_some());
         rt.note_upload_prefix_submitted(upload_paint, proof, rt.instances.len());
-        renderer.next_instances_with_prefix(upload_paint, looped.cloned(), proof, &rt.instances);
+        renderer.next_instances_with_prefix(upload_paint, looped.map(Vec::as_slice), proof, &rt.instances);
         upload_paint
     };
     let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
@@ -145,29 +215,65 @@ use super::*;
     // Re-check post-upload image state so freshly uploaded or disjoint offscreen shelf tiles do
     // not block arming while bound-page or visible-slot retries still fail closed.
     let blocking_dirty_images = !host.app.rt().dirty_images_safe_for_pose_only();
-    let pose_arming = host.maybe_stage_arm_retained_pose(
+    let pose_arming = host.app.rt().spatial_nodes().is_empty()
+        && host.maybe_stage_arm_retained_pose(
         size,
         has_alpha,
         blocking_dirty_images,
         looped.is_some(),
     );
     let compositor_active = is_compositor_active(host.app.as_ref());
-    let (part, whole_why) = {
+    #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+    let mut pending_spatial_arm: Option<PendingSpatialArm> = None;
+    #[cfg_attr(not(any(feature = "partial-damage", test, feature = "test-hooks")), allow(unused_mut))]
+    let (mut part, mut whole_why) = {
         let _damage = StageGuard::enter(FrameStage::Damage);
+        let damage_disabled = host
+            .gpu
+            .as_ref()
+            .is_some_and(|(_, r)| r.core.retained_damage_policy().is_disabled());
         if pose_arming {
             if let Some(l) = host.win.as_mut() {
-                let rt = host.app.rt();
-                let (clear, atlas, swap) = (
-                    rt.clear_color_for([size.0 as f32, size.1 as f32]),
-                    damage::GlyphAtlas::of(&rt.text.atlas),
-                    l.swap_generation(),
-                );
-                let _ = l
-                    .damage
-                    .plan(None, &rt.instances, size, clear, swap, atlas, rt.fade_stops(), false);
+                if damage_disabled {
+                    l.damage.reset();
+                    l.damage.seen = None;
+                } else {
+                    let rt = host.app.rt();
+                    let (clear, atlas, swap) = (
+                        rt.clear_color_for([size.0 as f32, size.1 as f32]),
+                        damage::GlyphAtlas::of(&rt.text.atlas),
+                        l.swap_generation(),
+                    );
+                    let _ = l.damage.plan(
+                        None,
+                        &rt.instances,
+                        size,
+                        clear,
+                        swap,
+                        atlas,
+                        rt.fade_stops(),
+                        false,
+                    );
+                }
             }
             profile.set_whole_why("retained pose arm");
             (None, Some("retained pose arm"))
+        } else if damage_disabled {
+            let (Some(l), Some((_, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+                unreachable!("window and gpu live across frame");
+            };
+            // Keep native-surface enclosing-scope tracking and layer invalidation up to date when
+            // surfaces exist; returns immediately when no native surfaces are active.
+            let _ = renderer
+                .core
+                .plan_surface_damage(&host.app.rt().instances, size);
+            renderer.arm_for_compositor(false);
+            renderer.set_damage_copy_target(crate::render::CopyRingTarget::NonPreserving);
+            l.damage.reset();
+            l.damage.seen = None;
+            let why = rune_render_core::damaged::RetainedDamagePolicy::Disabled.reject_reason(true);
+            profile.set_whole_why(why);
+            (None, Some(why))
         } else {
             let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
                 unreachable!("window and gpu live across frame");
@@ -181,8 +287,31 @@ use super::*;
             };
             let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
             let copy_dst = crate::render::damage_restore_via_copy(l.config.usage, gpu.backend());
+            let spatial_active = !rt.spatial_nodes().is_empty();
+            let spatial_hints = rt.damage_hints();
+            #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+            let spatial_loop_ok = looped
+                .is_none_or(|_| rt.paint.spatial.is_chunks_valid_for(rt.instances_digest_key()));
+            #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+            let spatial_hints_usable = had_spatial_nodes
+                && spatial_active
+                && renderer.has_active_spatial_nodes()
+                && spatial_loop_ok
+                && !compositor_active
+                && rt.surfaces.is_empty()
+                && dirty_images.is_none()
+                && surface_rects.is_empty()
+                && spatial_hints.is_some_and(|h| h.size == size && h.full_reason.is_none());
+            #[cfg(not(any(feature = "partial-damage", test, feature = "test-hooks")))]
+            let spatial_hints_usable = false;
             let whole = if l.alpha.is_some() {
                 Some("alpha")
+            } else if l.has_offscreen_pass() {
+                Some("hdr10")
+            } else if (had_spatial_nodes || spatial_active || renderer.has_active_spatial_nodes())
+                && !spatial_hints_usable
+            {
+                Some("spatial")
             } else if dirty_images.is_whole() {
                 Some("image")
             } else if surface_whole {
@@ -228,9 +357,32 @@ use super::*;
             .eligible();
             #[cfg(target_arch = "wasm32")]
             let allow_unfocused_quiet_blit = false;
+            #[cfg(not(target_arch = "wasm32"))]
+            let allow_unfocused_partial = {
+                #[cfg(target_os = "macos")]
+                let natively_occluded = l.natively_occluded();
+                #[cfg(not(target_os = "macos"))]
+                let natively_occluded = false;
+                UnfocusedPartialCadenceProbe {
+                    whole_none: whole.is_none(),
+                    compositor_active,
+                    visible: host.life.shown()
+                        && host.life.uncovered()
+                        && !l.minimized()
+                        && !natively_occluded,
+                    not_rested: host.rest != crate::window::Rest::Rested,
+                }
+                .eligible()
+            };
+            #[cfg(target_arch = "wasm32")]
+            let allow_unfocused_partial = false;
             let allow_unfocused_scroll =
                 whole.is_none() && allow_scroll && looped.is_none() && scrolling;
-            if suppressed_unfocused && !allow_unfocused_scroll && !allow_unfocused_quiet_blit {
+            if suppressed_unfocused
+                && !allow_unfocused_scroll
+                && !allow_unfocused_quiet_blit
+                && !allow_unfocused_partial
+            {
                 renderer.arm_for_compositor(false);
                 renderer.set_damage_copy_target(damage::copy_ring_target(
                     l.surface.as_ref(),
@@ -249,18 +401,40 @@ use super::*;
                         && compositor_active
                         && host.app.compositor_partial_frames(),
                 );
+                let copy_eligible = whole.is_none() && corners == 0.0 && !compositor_active;
                 #[cfg(target_os = "windows")]
-                let compositor_mailbox_preserving = l.compositor_paced_mailbox_preserving();
-                #[cfg(not(target_os = "windows"))]
-                let compositor_mailbox_preserving = false;
-                renderer.set_damage_copy_target(damage::copy_ring_target_with_pacing(
+                let copy_target = damage::copy_ring_target_with_pacing(
                     l.surface.as_ref(),
                     swap,
                     l.config.present_mode,
-                    whole.is_none() && corners == 0.0 && !compositor_active,
-                    compositor_mailbox_preserving,
-                ));
+                    copy_eligible,
+                    l.compositor_paced_mailbox_preserving(),
+                );
+                #[cfg(all(target_os = "linux", not(feature = "test-gpu-noop")))]
+                let copy_target = damage::copy_ring_target_with_image(
+                    drawable.swapchain_image_info(),
+                    swap,
+                    l.config.present_mode,
+                    copy_eligible,
+                    host.wayland,
+                    host.wayland
+                        && copy_eligible
+                        && l.surface.as_ref().is_some_and(damage::vulkan_present::presents_rects),
+                );
+                #[cfg(not(any(
+                    target_os = "windows",
+                    all(target_os = "linux", not(feature = "test-gpu-noop")),
+                )))]
+                let copy_target = damage::copy_ring_target_with_pacing(
+                    l.surface.as_ref(),
+                    swap,
+                    l.config.present_mode,
+                    copy_eligible,
+                    false,
+                );
+                renderer.set_damage_copy_target(copy_target);
                 let loop_ok = !suppressed_unfocused
+                    && !spatial_hints_usable
                     && looped.is_none_or(|p| {
                         match l.damage.can_patch_loop(
                             renderer.last_instances(),
@@ -310,12 +484,39 @@ use super::*;
                     l.damage.synthetic_present = synthetic_present;
                     (Some(present), None)
                 } else {
-                    let skip_prefix = renderer.damage_skip_prefix(
-                        rt.upload_prefix_proof(looped.is_some()),
-                        &rt.instances,
-                    );
                     let most_pct = l.damage.most_pct_for_gpu(gpu);
-                    let planned = l.damage.plan_with_images_surfaces_scroll_hint_and_most_inline(
+                    #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+                    let planned = {
+                        let clean_spans = if spatial_hints_usable {
+                            crate::render::upload::prefix::UploadCleanSpans::EMPTY
+                        } else {
+                            renderer.damage_skip_ranges(
+                                rt.upload_prefix_proof(looped.is_some()),
+                                &rt.instances,
+                            )
+                        };
+                        l.damage.plan_with_images_surfaces_scroll_hint_most_spans_and_hints_inline(
+                            renderer.last_instances(),
+                            &rt.instances,
+                            size,
+                            clear,
+                            swap,
+                            atlas,
+                            fade_stops,
+                            whole.is_none(),
+                            dirty_images.as_rects(),
+                            surface_rects,
+                            clean_spans,
+                            allow_scroll,
+                            scrolling,
+                            most_pct,
+                            spatial_hints.filter(|_| spatial_active && spatial_loop_ok),
+                        )
+                    };
+                    #[cfg(not(any(feature = "partial-damage", test, feature = "test-hooks")))]
+                    let planned = {
+                        let _ = (spatial_active, spatial_hints);
+                        l.damage.plan_with_images_surfaces_scroll_hint_and_most_inline(
                         renderer.last_instances(),
                         &rt.instances,
                         size,
@@ -326,11 +527,12 @@ use super::*;
                         whole.is_none(),
                         dirty_images.as_rects(),
                         surface_rects,
-                        skip_prefix,
+                        0,
                         allow_scroll,
                         scrolling,
                         most_pct,
-                    );
+                    )
+                    };
                     match planned.plan {
                         damage::InlinePlan::All(why) => {
                             let r = whole.unwrap_or(why);
@@ -339,79 +541,37 @@ use super::*;
                         }
                         damage::InlinePlan::Part { .. }
                             if suppressed_unfocused
-                                && !(allow_unfocused_quiet_blit && l.damage.synthetic_present) =>
+                                && !(allow_unfocused_quiet_blit && l.damage.synthetic_present)
+                                && !(allow_unfocused_partial && !l.damage.synthetic_present) =>
                         {
                             profile.set_whole_why("unfocused");
                             (None, Some("unfocused"))
                         }
-                        damage::InlinePlan::Part { draw, present } => {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            let unfocused_arm =
-                                if l.damage.synthetic_present && allow_unfocused_quiet_blit {
-                                    prepare_unfocused_synthetic_quiet_blit(
-                                        renderer,
-                                        &gpu.device,
-                                        &draw,
-                                        clear,
-                                        size,
-                                        l.config.format,
-                                        copy_dst,
-                                        crate::time::now(),
-                                    )
-                                } else {
-                                    UnfocusedQuietArm::NotApplicable
-                                };
-                            #[cfg(target_arch = "wasm32")]
-                            let unfocused_arm = UnfocusedQuietArm::NotApplicable;
-                            match unfocused_arm {
-                                UnfocusedQuietArm::ArmedDirectly => (Some(present), None),
-                                UnfocusedQuietArm::Rejected(why) => {
-                                    profile.set_whole_why(why);
-                                    (None, Some(why))
-                                }
-                                UnfocusedQuietArm::NotApplicable => {
-                                    renderer.arm_damage_culled_with_synthetic(
-                                        &gpu.device,
-                                        &gpu.queue,
-                                        &rt.instances,
-                                        &draw,
-                                        clear,
-                                        size,
-                                        l.config.format,
-                                        copy_dst,
-                                        l.damage.synthetic_present,
-                                    );
-                                    let first_dirty = match (
-                                        planned.first_dirty_image,
-                                        renderer.core.first_changed_surface_before(),
-                                    ) {
-                                        (Some(a), Some(b)) => Some(a.min(b)),
-                                        (Some(a), None) | (None, Some(a)) => Some(a),
-                                        (None, None) => None,
-                                    };
-                                    renderer.note_armed_dirty_image(&rt.instances, first_dirty);
-                                    (Some(present), None)
-                                }
-                            }
+                        #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+                        plan @ (damage::InlinePlan::Part { .. } | damage::InlinePlan::ScrollBlit { .. })
+                            if spatial_hints_usable =>
+                        {
+                            // Defer arming until after `prepare_chunks` / `set_spatial_nodes` finish.
+                            pending_spatial_arm = Some(PendingSpatialArm {
+                                plan, copy_target, clear, copy_dst, suppressed_unfocused,
+                                allow_unfocused_quiet_blit, allow_unfocused_partial,
+                            });
+                            (None, None)
                         }
-                        damage::InlinePlan::ScrollBlit {
-                            blit,
-                            draw,
-                            present,
-                        } => {
-                            if !compositor_active
-                                && renderer.arm_damage_scroll_culled(
-                                    &gpu.device,
-                                    &gpu.queue,
-                                    &rt.instances,
-                                    blit,
-                                    &draw,
-                                    clear,
-                                    size,
-                                    l.config.format,
-                                    copy_dst,
-                                )
-                            {
+                        damage::InlinePlan::Part { draw, present } => {
+                            let (p, w) = arm_window_part_damage(
+                                l, gpu, renderer, &rt.instances, &draw, present,
+                                planned.first_dirty_image, clear, size, copy_dst,
+                                suppressed_unfocused, allow_unfocused_quiet_blit, allow_unfocused_partial,
+                            );
+                            if let Some(why) = w { profile.set_whole_why(why); }
+                            (p, w)
+                        }
+                        damage::InlinePlan::ScrollBlit { blit, draw, present } => {
+                            if !compositor_active && renderer.arm_damage_scroll_culled(
+                                &gpu.device, &gpu.queue, &rt.instances, blit, &draw,
+                                clear, size, l.config.format, copy_dst,
+                            ) {
                                 (Some(present), None)
                             } else {
                                 let r = whole.unwrap_or("scroll");
@@ -431,17 +591,54 @@ use super::*;
         && !host.poll_gpu_loss()
         && let Some((gpu, renderer)) = host.gpu.as_mut()
     {
-        let invalidated = prepare_default_ui_for_upload(
+        // `prepare_gpu_resources_with` already ran `sync_effect_slices` on this frame.
+        let invalidated = prepare_default_ui_for_upload_inner(
             gpu,
             renderer,
             host.app.rt_mut(),
             size,
             upload_paint,
+            false,
         );
         (true, invalidated)
     } else {
         (false, false)
     };
+    #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
+    if let Some(arm) = pending_spatial_arm {
+        let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+            unreachable!("window and gpu live across frame");
+        };
+        let rt = host.app.rt();
+        if !ui_prepared || need_recovery_redraw || !renderer.has_active_spatial_nodes() {
+            if need_recovery_redraw { l.damage.reset(); }
+            let r = if need_recovery_redraw { "glyph atlas" } else { "spatial" };
+            profile.set_whole_why(r);
+            (part, whole_why) = (None, Some(r));
+        } else {
+            renderer.set_damage_copy_target(arm.copy_target);
+            let (p, w) = match arm.plan {
+                damage::InlinePlan::Part { draw, present } => arm_window_part_damage(
+                    l, gpu, renderer, &rt.instances, &draw, present, None, arm.clear, size,
+                    arm.copy_dst, arm.suppressed_unfocused, arm.allow_unfocused_quiet_blit,
+                    arm.allow_unfocused_partial,
+                ),
+                damage::InlinePlan::ScrollBlit { blit, draw, present } => {
+                    if renderer.arm_damage_scroll_culled(
+                        &gpu.device, &gpu.queue, &rt.instances, blit, &draw,
+                        arm.clear, size, l.config.format, arm.copy_dst,
+                    ) {
+                        (Some(present), None)
+                    } else {
+                        (None, Some("scroll"))
+                    }
+                }
+                damage::InlinePlan::All(why) => (None, Some(why)),
+            };
+            if let Some(why) = w { profile.set_whole_why(why); }
+            (part, whole_why) = (p, w);
+        }
+    }
     if need_recovery_redraw && let Some(l) = host.win.as_ref() {
         l.request_redraw();
     }
@@ -474,16 +671,64 @@ use super::*;
     size: (u32, u32),
     upload_paint: u64,
 ) -> bool {
+    prepare_default_ui_for_upload_inner(gpu, renderer, rt, size, upload_paint, true)
+}
+
+/// Prepares default UI uploads through persistent GPU chunk slices when `rt` produced an eligible
+/// spatial chunk stream (no layers, effects, backdrop blurs, native surfaces, or unstamped
+/// post-build in-place patches), falling back to flat `prepare_ui` otherwise.
+#[inline]
+fn prepare_ui_or_chunks(
+    renderer: &mut crate::render::Renderer,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    rt: &mut crate::runtime::RuntimeCore,
+    size: (u32, u32),
+) {
+    let stamp = rt.instances_digest_key();
+    let use_chunks = rt.surfaces.is_empty()
+        && !rt.has_layer_effects_in_chunks()
+        && rt.paint.spatial.is_chunks_valid_for(stamp)
+        && !rt.paint.spatial.nodes().is_empty();
+    if use_chunks {
+        let instances = &rt.instances;
+        let spatial_nodes = rt.paint.spatial.nodes();
+        let chunks = rt.paint.spatial.draw_chunks();
+        let refs: rune_core::SmallVec<crate::render::DrawChunkRef<'_>, 16> = chunks
+            .iter()
+            .map(|c| crate::render::DrawChunkRef {
+                chunk_id: c.chunk_id,
+                revision: c.revision,
+                spatial_id: c.spatial_id,
+                instances: &instances[c.range.clone()],
+            })
+            .collect();
+        renderer.prepare_chunks(device, queue, &mut rt.text.atlas, spatial_nodes, &refs, size);
+    } else {
+        renderer.set_spatial_nodes(rt.spatial_nodes());
+        let paint = rt.paint_buffers_mut();
+        renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
+    }
+}
+fn prepare_default_ui_for_upload_inner(
+    gpu: &crate::render::Gpu,
+    renderer: &mut crate::render::Renderer,
+    rt: &mut crate::runtime::RuntimeCore,
+    size: (u32, u32),
+    upload_paint: u64,
+    sync_effects: bool,
+) -> bool {
     renderer.set_fade_stops(rt.fade_stops());
-    crate::frame::host_step::sync_effect_slices(renderer, rt);
+    if sync_effects {
+        crate::frame::host_step::sync_effect_slices(renderer, rt);
+    }
     let before = (
         rt.text.atlas.clock(),
         rt.text.atlas.outlines.generation(),
         rt.text.atlas.resets(),
         rt.text.atlas.resident_caches.len(),
     );
-    let paint = rt.paint_buffers_mut();
-    renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
+    prepare_ui_or_chunks(renderer, &gpu.device, &gpu.queue, rt, size);
     let invalidated = rt.text.atlas.clock() != before.0
         || rt.text.atlas.outlines.generation() != before.1
         || rt.text.atlas.resets() != before.2
@@ -511,283 +756,4 @@ use super::*;
         rt.frame.clear_default_ui_prepared();
     }
     invalidated
-}
-
-/// Fail-closed pre-plan probe deciding whether an actively paced unfocused window may evaluate
-/// empty-damage (`synthetic_present`) quiet-blit priming instead of immediately reporting
-/// `whole_why = "unfocused"`.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug)]
-#[doc(hidden)] pub struct UnfocusedQuietBlitProbe {
-    #[doc(hidden)] pub whole_none: bool,
-    #[doc(hidden)] pub compositor_active: bool,
-    #[doc(hidden)] pub corners_zero: bool,
-    #[doc(hidden)] pub looped_none: bool,
-    #[doc(hidden)] pub dirty_images_none: bool,
-    #[doc(hidden)] pub surfaces_empty: bool,
-    #[doc(hidden)] pub effects_empty: bool,
-    #[doc(hidden)] pub loop_check_on: bool,
-    #[doc(hidden)] pub actively_paced: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl UnfocusedQuietBlitProbe {
-    #[inline]
-    #[doc(hidden)] pub const fn eligible(self) -> bool {
-        self.whole_none
-            && !self.compositor_active
-            && self.corners_zero
-            && self.looped_none
-            && self.dirty_images_none
-            && self.surfaces_empty
-            && self.effects_empty
-            && !self.loop_check_on
-            && self.actively_paced
-    }
-}
-
-/// Outcome of preparing an actively paced unfocused `synthetic_present` quiet-blit frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)] pub enum UnfocusedQuietArm {
-    /// Focused window, non-synthetic draw rect, or matching unexpired unfocused `Retained` whose
-    /// `unfocused_since` timestamp was refreshed: continue into `arm_damage_culled_with_synthetic`.
-    NotApplicable,
-    /// Unfocused quiet-blit priming (`PrimingUnfocused`) or allocation (`Behind`) was armed on
-    /// `DamageState`; skip `arm_damage_culled_with_synthetic`.
-    #[cfg_attr(
-        any(target_arch = "wasm32", not(any(feature = "partial-damage", test, feature = "test-hooks"))),
-        allow(dead_code)
-    )]
-    ArmedDirectly,
-    /// Rejected due to clear, size, or policy cap; caller records whole-frame reason.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    Rejected(&'static str),
-}
-
-/// Whole-frame fallback when `partial-damage` is disabled.
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(any(feature = "partial-damage", test, feature = "test-hooks"))
-))]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn prepare_unfocused_synthetic_quiet_blit(
-    _renderer: &crate::render::Renderer,
-    _device: &rune_gpu::Device,
-    _draw: &[[u32; 4]],
-    _clear: [f32; 4],
-    _size: (u32, u32),
-    _format: rune_gpu::TextureFormat,
-    _copy_dst: bool,
-    _now: crate::time::Instant,
-) -> UnfocusedQuietArm {
-    UnfocusedQuietArm::Rejected("whole frames")
-}
-
-/// Advances unfocused `RetainedState` for an actively paced empty-damage (`synthetic_present`)
-/// frame so stationary unfocused windows can prime and execute `EmptyDamageBlitGate` while still
-/// expiring cleanly after `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`) of unfocused idle.
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "partial-damage", test, feature = "test-hooks")))]
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn prepare_unfocused_synthetic_quiet_blit(
-    renderer: &crate::render::Renderer,
-    device: &rune_gpu::Device,
-    draw: &[[u32; 4]],
-    clear: [f32; 4],
-    size: (u32, u32),
-    format: rune_gpu::TextureFormat,
-    copy_dst: bool,
-    now: crate::time::Instant,
-) -> UnfocusedQuietArm {
-    use rune_render_core::damaged::retained::UNFOCUSED_RETAINED_RELEASE_AFTER;
-    use rune_render_core::damaged::{
-        Blit, Clear, Retained, RetainedDamagePolicy, RetainedHazards, RetainedSpec, RetainedState,
-    };
-
-    if draw != [[0u32, 0, 1, 1]].as_slice() {
-        return UnfocusedQuietArm::NotApplicable;
-    }
-
-    enum Step {
-        NotApplicable,
-        PrimeDirect,
-        Allocate,
-        Reject(&'static str),
-    }
-
-    let view_format = renderer.format();
-    let needs_blit = !copy_dst;
-    let spec = RetainedSpec { size, format, view_format, needs_blit };
-
-    let mut retired: Option<Retained> = None;
-    let outcome = {
-        let mut guard = renderer.core.lock_damage();
-        let d = &mut *guard;
-        let unfocused = matches!(
-            d.retained,
-            RetainedState::ColdUnfocused { .. }
-                | RetainedState::PrimingUnfocused { .. }
-                | RetainedState::PrimedUnfocused { .. }
-                | RetainedState::Behind { unfocused_since: Some(_), .. }
-                | RetainedState::Current { unfocused_since: Some(_), .. }
-        );
-        if !unfocused {
-            return UnfocusedQuietArm::NotApplicable;
-        }
-        let mobile_tbdr_gated = d.policy == RetainedDamagePolicy::MobileTbdr
-            && d.policy.gates_small_area_for(size, format);
-        let step = if !rune_render_core::damaged::supports_clear(clear) {
-            Step::Reject("clear")
-        } else if size.0 == 0 || size.1 == 0 {
-            Step::Reject("size")
-        } else if d.policy.exceeds_cap_for(size, format) {
-            Step::Reject(d.policy.reject_reason(true))
-        } else {
-            match &mut d.retained {
-                RetainedState::Behind { retained, unfocused_since: Some(since), .. }
-                | RetainedState::Current { retained, unfocused_since: Some(since), .. } => {
-                    if now.saturating_duration_since(*since) < UNFOCUSED_RETAINED_RELEASE_AFTER
-                        && retained.matches(spec)
-                    {
-                        *since = now;
-                        Step::NotApplicable
-                    } else if mobile_tbdr_gated {
-                        Step::Reject(d.policy.reject_reason_for(false, true))
-                    } else {
-                        Step::PrimeDirect
-                    }
-                }
-                _ if mobile_tbdr_gated => Step::Reject(d.policy.reject_reason_for(false, true)),
-                RetainedState::PrimedUnfocused { spec: old, since }
-                    if *old == spec
-                        && now.saturating_duration_since(*since)
-                            < UNFOCUSED_RETAINED_RELEASE_AFTER =>
-                {
-                    Step::Allocate
-                }
-                RetainedState::ColdUnfocused { .. }
-                | RetainedState::PrimingUnfocused { .. }
-                | RetainedState::PrimedUnfocused { .. } => Step::PrimeDirect,
-                _ => Step::NotApplicable,
-            }
-        };
-        match step {
-            Step::NotApplicable => UnfocusedQuietArm::NotApplicable,
-            Step::Reject(why) => {
-                if d.policy.exceeds_cap_for(size, format) || mobile_tbdr_gated {
-                    let prev = std::mem::replace(
-                        &mut d.retained,
-                        RetainedState::ColdUnfocused { since: now },
-                    );
-                    retired = match prev {
-                        RetainedState::Behind { retained, .. }
-                        | RetainedState::Current { retained, .. } => Some(retained),
-                        _ => None,
-                    };
-                }
-                d.armed.clear();
-                d.loop_armed = false;
-                d.hazard_scratch.reset_armed();
-                let old_runs = d.runs.take();
-                d.scratch.stash_runs(old_runs);
-                (d.layers_reached, d.use_copy, d.drawn) = (false, false, Some(Err(why)));
-                d.present_baseline.begin_frame();
-                d.sync_gauge();
-                UnfocusedQuietArm::Rejected(why)
-            }
-            Step::PrimeDirect | Step::Allocate => {
-                if matches!(step, Step::PrimeDirect) {
-                    let prev = std::mem::replace(
-                        &mut d.retained,
-                        RetainedState::PrimingUnfocused { spec, since: now },
-                    );
-                    retired = match prev {
-                        RetainedState::Behind { retained, .. }
-                        | RetainedState::Current { retained, .. } => Some(retained),
-                        _ => None,
-                    };
-                } else {
-                    if clear == [0.0; 4]
-                        && d.clear_transparent
-                            .as_ref()
-                            .is_none_or(|c| c.format != view_format)
-                    {
-                        d.clear_transparent = Some(Clear::new(device, view_format));
-                    }
-                    if needs_blit && d.blit.as_ref().is_none_or(|b| b.format != view_format) {
-                        d.blit = Some(Blit::new(device, view_format));
-                    }
-                    let view_formats = if view_format != format {
-                        &[view_format][..]
-                    } else {
-                        &[]
-                    };
-                    let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
-                        | rune_gpu::TextureUsages::COPY_SRC
-                        | if needs_blit {
-                            rune_gpu::TextureUsages::TEXTURE_BINDING
-                        } else {
-                            rune_gpu::TextureUsages::COPY_DST
-                        };
-                    let texture = device.create_texture(&rune_gpu::TextureDescriptor {
-                        label: Some("last frame"),
-                        size: rune_gpu::Extent3d {
-                            width: size.0,
-                            height: size.1,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: rune_gpu::TextureDimension::D2,
-                        format,
-                        usage,
-                        view_formats,
-                    });
-                    let view = texture.create_view(&rune_gpu::TextureViewDescriptor {
-                        format: (view_format != format).then_some(view_format),
-                        ..Default::default()
-                    });
-                    let blit_bind = needs_blit
-                        .then(|| d.blit.as_ref().expect("blit prepared").bind(device, &view));
-                    d.retained = RetainedState::PrimedUnfocused { spec, since: now };
-                    d.retained.install(Retained {
-                        texture: texture.into(),
-                        view,
-                        view_format,
-                        blit_bind,
-                        hazards: RetainedHazards::default(),
-                        scroll_back: None,
-                    });
-                }
-                d.armed.clear();
-                d.hazard_scratch.reset_armed();
-                d.armed.push([0, 0, 1, 1]);
-                let old_runs = d.runs.take();
-                d.scratch.stash_runs(old_runs);
-                (
-                    d.layers_reached,
-                    d.loop_armed,
-                    d.use_copy,
-                    d.clear,
-                    d.last_restore,
-                    d.last_copy_plan,
-                ) = (
-                    false,
-                    false,
-                    copy_dst,
-                    clear,
-                    Default::default(),
-                    Default::default(),
-                );
-                d.scroll_blit = None;
-                d.last_scroll_blit = Default::default();
-                d.drawn = Some(Err("drawn by the compositor"));
-                d.present_baseline.begin_frame();
-                d.sync_gauge();
-                UnfocusedQuietArm::ArmedDirectly
-            }
-        }
-    };
-    drop(retired);
-    outcome
 }

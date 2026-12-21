@@ -42,8 +42,9 @@ impl OverlayCore {
         shared.init_pointer_edge(pointer_edge);
         let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
         crate::input::host_events::refresh_accessibility_preferences(rt);
-        crate::platform::accent::watch();
-        rt.set_system_accent(crate::system_accent());
+        let accent_dark = crate::platform::accent::initial_dark(None);
+        crate::platform::accent::watch_for(accent_dark);
+        rt.set_system_accent(crate::platform::accent::current_for(accent_dark));
         crate::platform::scroll_bars::watch();
         rt.set_system_scroll_bars_state(crate::platform::scroll_bars::current());
         rt.wall_start = Some(crate::time::now());
@@ -96,6 +97,11 @@ impl OverlayCore {
                 not(any(target_os = "macos", target_os = "ios", target_os = "android"))
             ))]
             wayland_globals: None,
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
+            layer_drop_sync: None,
             mods: Default::default(),
             control_click: false,
             ime: Default::default(),
@@ -119,11 +125,13 @@ impl OverlayCore {
             backoff: Default::default(),
             hidden_pace: Default::default(),
             app_woken: None,
+            a11y_woken: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_wake: None,
             #[cfg(target_os = "windows")]
             slot_wake: None,
             meter,
+            frame_reports: crate::frame::encoded::FrameReports::new(None, Some(name)),
             refollow_away: None,
             #[cfg(not(target_os = "macos"))]
             pinned_monitor: None,
@@ -157,6 +165,7 @@ impl OverlayCore {
             last_work_area: None,
             pending_layer: layer_configure::PendingLayer::default(),
             wayland_resize: sizing::WaylandResize::Ready,
+            staged_layer_deadline: None,
             sizing: sizing::SizingConfig::default(),
             wayland_layer: wayland_layer::WaylandLayerConfig::default(),
             key_hold: keys::KeyHold::default(),
@@ -179,6 +188,10 @@ impl OverlayCore {
             test_present_mode: None,
             #[cfg(any(test, feature = "test-hooks"))]
             test_layer_can_present: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_layer_staged: false,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_layer_staged_scale_only: false,
             #[cfg(any(test, feature = "test-hooks"))]
             test_window_backing: false,
             #[cfg(any(test, feature = "test-hooks"))]

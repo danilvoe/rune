@@ -14,11 +14,12 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune_staging::{GrowBuffer, Staging};
 
 use super::{GlyphPackStats, RunKind, set_pipeline_preserving_style_block};
-use crate::{Instance, KIND_RECT, KIND_SHADOW, pass};
+use crate::{Instance, Kind, pack_kind_spatial, pass};
 
 /// Lowers one `Kind::Shadow` instance into an outset, feathered `Kind::Rect` compatible with
 /// `rect_fast.wgsl`.
@@ -58,7 +59,7 @@ pub(crate) fn lower_shadow_to_rect(inst: &Instance) -> Instance {
         radii,
         fill: inst.fill,
         border: [0.0; 4],
-        params: [0.0, KIND_RECT, feather, 1.0],
+        params: [0.0, pack_kind_spatial(Kind::Rect, inst.spatial_id()), feather, 1.0],
         uv,
         clip: inst.clip,
         fade: [0; 4],
@@ -119,8 +120,7 @@ pub(crate) fn sync_slot(
     staging: &Staging,
     instances: &[Instance],
 ) {
-    let shadow_bits = KIND_SHADOW.to_bits();
-    let has_any = instances.iter().any(|i| i.params[1].to_bits() == shadow_bits);
+    let has_any = instances.iter().any(|i| i.kind() == Some(Kind::Shadow));
     if !has_any {
         if let Some(fs) = slot.as_mut() {
             fs.slots.clear();
@@ -134,7 +134,7 @@ pub(crate) fn sync_slot(
     fs.slots.clear();
     fs.lowered.clear();
     for (idx, inst) in instances.iter().enumerate() {
-        if inst.params[1].to_bits() == shadow_bits
+        if inst.kind() == Some(Kind::Shadow)
             && let Ok(slot_idx) = u32::try_from(idx)
         {
             fs.slots.push(slot_idx);
@@ -175,9 +175,35 @@ const fn is_rect_run(kind: RunKind) -> bool {
     )
 }
 
+static WARNED_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+#[cold]
+#[inline(never)]
+fn warn_unsupported_kind(kind: RunKind) {
+    if WARNED_UNSUPPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let msg = format!(
+        "Uber::FlatCore skipped unsupported primitive {kind:?} because `uber-shaders` is disabled; enable `uber-shaders` on `rune` to render non-flat primitives"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("rune: {msg} (further warnings suppressed)");
+    #[cfg(target_arch = "wasm32")]
+    web_sys::console::warn_1(&format!("rune: {msg} (further warnings suppressed)").into());
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::ShaderPipelineFallback,
+        None,
+        &msg,
+    );
+}
+
 /// Draws `run` under `Uber::FlatCore`, emitting `Kind::Rect` runs from `instances`, lowered
 /// `Kind::Shadow` runs from `flat_shadows`, and skipping non-rect markers/primitives so
-/// `rect_fast.wgsl` never paints solid boxes over layer markers or uncompacted glyphs.
+/// `rect_fast.wgsl` never paints solid boxes over layer markers or uncompacted glyphs (emitting
+/// a one-shot warning and `ShaderPipelineFallback` diagnostic the first time a primitive is
+/// skipped).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_wide_flat_run(
     raw_pass: &mut rune_gpu::RenderPass<'_>,
@@ -248,6 +274,9 @@ pub(super) fn draw_wide_flat_run(
             raw_pass.draw(0..4, s..s + count);
             i += count;
         } else {
+            if !WARNED_UNSUPPORTED.load(Ordering::Relaxed) {
+                warn_unsupported_kind(kind);
+            }
             i += 1;
         }
     }

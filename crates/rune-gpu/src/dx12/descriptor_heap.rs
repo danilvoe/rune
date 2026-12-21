@@ -1,5 +1,5 @@
 //! D3D12 descriptor heap management:
-//! - Shader-visible `GeneralHeap` (`1,000,000` CBV/SRV/UAV descriptors) with coalescing range free-list
+//! - Shader-visible `GeneralHeap` (up to `65,536` CBV/SRV/UAV descriptors) with coalescing range free-list
 //! - Clamped shader-visible `SamplerHeap` (`2,048` deduplicated, refcounted descriptors)
 //! - `Weak` cache of shared immutable `SamplerIndexBuffer`s for per-bind-group sampler indirection
 //! - Chunked CPU-only `CpuPool`s (RTV, DSV, CBV/SRV/UAV staging) with trailing empty-heap pop
@@ -8,10 +8,11 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
+
+use rune_core::FxHashMap;
 
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -21,8 +22,21 @@ use crate::types;
 
 /// D3D12 Tier 1-3 baseline ceiling for shader-visible sampler heaps (`2048` unique samplers).
 pub const SAMPLER_HEAP_CAPACITY: u32 = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
-/// Shader-visible CBV/SRV/UAV heap capacity (`1,000,000` descriptors, Tier 1-3 safe).
-pub const GENERAL_HEAP_CAPACITY: u32 = 1_000_000;
+/// Maximum shader-visible CBV/SRV/UAV heap capacity (`65_536` descriptors, 2 MiB at 32 B/slot).
+/// `Dx12Adapter::request_device` sizes each heap from `required_limits.max_non_sampler_bindings`
+/// clamped to `1..=GENERAL_HEAP_CAPACITY` (so callers requesting `32_768` allocate a 1 MiB heap).
+/// Note: each bind group with one or more samplers also consumes `+1` hidden SRV slot for its
+/// `SamplerIndexBuffer` indirection table.
+pub const GENERAL_HEAP_CAPACITY: u32 = 65_536;
+
+/// Returns DX12 limits with `max_non_sampler_bindings` clamped to `1..=GENERAL_HEAP_CAPACITY`
+/// (each bind group containing samplers also consumes `+1` hidden `SamplerIndexBuffer` SRV slot).
+pub(crate) fn device_limits(requested_non_sampler_bindings: u32) -> types::Limits {
+    types::Limits {
+        max_non_sampler_bindings: requested_non_sampler_bindings.clamp(1, GENERAL_HEAP_CAPACITY),
+        ..types::Limits::default()
+    }
+}
 const CPU_HEAP_STAGE_RETAIN_CAPACITY: usize = 64;
 
 /// A single CPU descriptor handle allocated from a [`CpuPool`], carrying its owning chunk index.
@@ -157,7 +171,7 @@ impl RangeFreeList {
     }
 }
 
-/// Shader-visible `CBV_SRV_UAV` heap (`1,000,000` descriptors).
+/// Shader-visible `CBV_SRV_UAV` heap (up to [`GENERAL_HEAP_CAPACITY`] descriptors).
 pub struct GeneralHeap {
     pub raw: ID3D12DescriptorHeap,
     pub ty: D3D12_DESCRIPTOR_HEAP_TYPE,
@@ -268,7 +282,7 @@ impl SamplerDescKey {
 }
 
 struct SamplerHeapState {
-    by_key: HashMap<SamplerDescKey, (u32, u32)>,
+    by_key: FxHashMap<SamplerDescKey, (u32, u32)>,
     free_slots: Vec<u32>,
     next_fresh: u32,
 }
@@ -305,7 +319,7 @@ impl SamplerHeap {
             cpu_start,
             gpu_start,
             state: Mutex::new(SamplerHeapState {
-                by_key: HashMap::new(),
+                by_key: FxHashMap::default(),
                 free_slots: Vec::new(),
                 next_fresh: 0,
             }),
@@ -387,7 +401,7 @@ impl Drop for SamplerIndexBuffer {
 /// `Weak` deduplication cache of shared [`SamplerIndexBuffer`]s.
 #[derive(Default)]
 pub struct SamplerIndexCache {
-    entries: Mutex<HashMap<Box<[u32]>, Weak<SamplerIndexBuffer>>>,
+    entries: Mutex<FxHashMap<Box<[u32]>, Weak<SamplerIndexBuffer>>>,
 }
 
 impl SamplerIndexCache {
@@ -627,9 +641,10 @@ pub struct DescriptorHeaps {
 }
 
 impl DescriptorHeaps {
-    pub(crate) fn new(device: &ID3D12Device) -> Result<Self, Dx12Error> {
+    pub(crate) fn new(device: &ID3D12Device, general_capacity: u32) -> Result<Self, Dx12Error> {
+        let general_capacity = general_capacity.clamp(1, GENERAL_HEAP_CAPACITY);
         Ok(Self {
-            general: GeneralHeap::new(device, GENERAL_HEAP_CAPACITY)?,
+            general: GeneralHeap::new(device, general_capacity)?,
             samplers: SamplerHeap::new(device)?,
             rtv: CpuPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 64),
             dsv: CpuPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 32),
@@ -654,26 +669,21 @@ impl DescriptorHeaps {
             return Ok(self.general.at(0, 0));
         }
         let dst = self.general.allocate(count)?;
-        let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
-        stage.clear();
-        for &h in src_handles {
-            stage.push(h);
-        }
-        let ones = vec![1u32; src_handles.len()];
         // SAFETY: caller guarantees every handle in `src_handles` is a live CPU-only CBV/SRV/UAV
-        // descriptor; `dst` is an exclusively allocated contiguous slice in `self.general`.
+        // descriptor; `src_handles` is contiguous for `count` single-descriptor ranges (`src_sizes`
+        // is `None` / `NULL`, meaning 1 descriptor per source range per D3D12), and `dst` is an
+        // exclusively allocated contiguous slice of `count` descriptors in `self.general`.
         unsafe {
             device.CopyDescriptors(
                 1,
                 &dst.cpu,
                 Some(&count),
                 count,
-                stage.as_slice().as_ptr(),
-                Some(ones.as_ptr()),
+                src_handles.as_ptr(),
+                None,
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             );
         }
-        stage.clear();
         Ok(dst)
     }
 

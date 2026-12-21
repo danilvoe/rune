@@ -261,7 +261,8 @@ impl RuntimeCore {
         let read_only = self.focused_input_read_only();
         let key_platform = self.kbd.key_platform;
         let ext_mod = one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta();
-        // Inside a list item or code block, Tab (and Shift+Tab in lists) edits the document by default.
+        // Inside a list item or code block, Tab (and Shift+Tab in nested lists) edits unless
+        // the field opts out via `El::indent_with_tab(false)`.
         if !ext_mod && self.try_focused_tab_edit(app, ev, read_only, key_platform, one) {
             return Handled;
         }
@@ -362,21 +363,22 @@ impl RuntimeCore {
         key_platform: crate::KeyPlatform,
         one: &mut Tx,
     ) -> bool {
-        if ev.key == crate::edit::Key::Tab
-            && !ev.mods.cmd
-            && !ev.mods.alt
-            && !ev.mods.ctrl
-            && !read_only
-            && self.focused_input().is_some_and(|i| {
-                !i.single_line
-                    && !i.edit.is_secure()
-                    && (i.edit.selection_in_list() || (!ev.mods.shift && i.edit.active_block() == crate::edit::Block::Code))
-            })
-        {
-            let layout = self.focused_layout();
-            return self.with_focused(app, crate::InputCause::Typed, |e| { let v = layout.as_ref().map(TextLayout::view); e.key_in_on(ev, v.as_ref().map(|f| crate::text::EditFlowRef(f)), key_platform) }, one);
+        if ev.key != crate::edit::Key::Tab || ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || read_only || self.focused_input_disabled() {
+            return false;
         }
-        false
+        let Some(i) = self.focused_input().filter(|i| i.indent_with_tab && !i.single_line && !i.edit.is_secure()) else {
+            return false;
+        };
+        #[cfg(feature = "text-edit")]
+        let handles = i.access.as_ref().and_then(|a| a(app.states())).is_some_and(|e| {
+            !e.is_secure() && !e.is_plain()
+                && if ev.mods.shift { e.can_outdent_list() } else { e.selection_in_list() || e.active_block() == crate::edit::Block::Code }
+        });
+        #[cfg(not(feature = "text-edit"))]
+        let handles = { let _ = i; false };
+        if !handles { return false; }
+        let layout = self.focused_layout();
+        self.with_focused(app, crate::InputCause::Typed, |e| { let v = layout.as_ref().map(TextLayout::view); e.key_in_on(ev, v.as_ref().map(|f| crate::text::EditFlowRef(f)), key_platform) }, one)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -500,8 +502,8 @@ impl RuntimeCore {
             return false;
         };
         let focused_secure = self.focused_index().is_some_and(|i| {
-            std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-                .any(|k| self.tree.nodes[k].is_secure())
+            std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+                .any(|k| self.tree.node(k).is_secure())
         });
         let cause = if cut { crate::InputCause::Cut } else { crate::InputCause::Other };
         self.with_focused_state(app, cause, |mut state, access, tx| {
@@ -566,14 +568,13 @@ impl RuntimeCore {
         let (before, visual) = match (&access, can_read_live) {
             (Some(access), true) => {
                 let Some(edit) = access(app.states()) else { return false };
-                let before = need_before
-                    .then(|| self.kbd.focus.owned().map(|path| selection::caret::CaretFollowCheck::new(path, edit)))
-                    .flatten();
+                let before = (need_before && self.kbd.focus.path().is_some())
+                    .then(|| selection::caret::CaretFollowCheck::new(String::new(), edit));
                 (before, self.focused_input_visual_for(Some(edit)))
             }
             _ => {
-                let before = need_before
-                    .then(|| Some(selection::caret::CaretFollowCheck::new(self.kbd.focus.owned()?, &self.focused_input()?.edit)))
+                let before = (need_before && self.kbd.focus.path().is_some())
+                    .then(|| self.focused_input().map(|inp| selection::caret::CaretFollowCheck::new(String::new(), &inp.edit)))
                     .flatten();
                 (before, self.focused_input_visual_for(None))
             }
@@ -593,7 +594,11 @@ impl RuntimeCore {
             return false;
         }
         if self.focused_input_local_only() { one.local_only = true; }
-        if !one.live_only && let Some(check) = before {
+        if !one.live_only
+            && let Some(mut check) = before
+            && let Some(path) = self.kbd.focus.owned()
+        {
+            check.path = path;
             self.edit.caret_follow_check = Some(check);
         }
         self.edit.caret_blink.activity();
@@ -603,10 +608,10 @@ impl RuntimeCore {
     fn focused_page_lines(&self, layout: Option<&TextLayout>) -> usize {
         const DEFAULT_PAGE_LINES: usize = 10;
         let Some(i) = self.focused_index() else { return DEFAULT_PAGE_LINES };
-        let view_h = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-            .find(|&k| self.tree.nodes[k].scroll.is_some())
-            .map(|k| self.tree.nodes[k].local.h)
-            .unwrap_or_else(|| self.tree.nodes[i].local.h);
+        let view_h = std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
+            .find(|&k| self.tree.node(k).scroll.is_some())
+            .map(|k| self.node_h(self.tree.node(k)))
+            .unwrap_or_else(|| self.node_h(self.tree.node(i)));
         if !view_h.is_finite() || view_h <= 1.0 {
             return DEFAULT_PAGE_LINES;
         }

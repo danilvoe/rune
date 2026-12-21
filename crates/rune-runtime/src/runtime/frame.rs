@@ -20,6 +20,7 @@ use super::*;
     pub open_paths: Vec<crate::open_path::PathRequest>,
     pub open_with_paths: Vec<crate::open_path::OpenWithCall>,
     pub trash_paths: Vec<crate::open_path::TrashCall>,
+    pub quick_look_paths: Vec<std::path::PathBuf>,
     pub look_ups: Vec<crate::look_up::PendingLookUp>,
     pub haptics: Vec<crate::Haptic>,
 }
@@ -31,6 +32,7 @@ impl EndOfFrameRequests {
             && self.open_paths.is_empty()
             && self.open_with_paths.is_empty()
             && self.trash_paths.is_empty()
+            && self.quick_look_paths.is_empty()
             && self.look_ups.is_empty()
             && self.haptics.is_empty()
     }
@@ -45,6 +47,7 @@ impl EndOfFrameRequests {
             open_paths: std::mem::take(&mut cold.open_paths),
             open_with_paths: std::mem::take(&mut cold.open_with_paths),
             trash_paths: std::mem::take(&mut cold.trash_paths),
+            quick_look_paths: std::mem::take(&mut cold.quick_look_paths),
             look_ups: std::mem::take(&mut cold.look_ups),
             haptics: std::mem::take(&mut cold.haptics),
         }
@@ -59,6 +62,7 @@ impl EndOfFrameRequests {
         self.open_paths.extend(std::mem::take(&mut cold.open_paths));
         self.open_with_paths.extend(std::mem::take(&mut cold.open_with_paths));
         self.trash_paths.extend(std::mem::take(&mut cold.trash_paths));
+        self.quick_look_paths.extend(std::mem::take(&mut cold.quick_look_paths));
         self.look_ups.extend(std::mem::take(&mut cold.look_ups));
         self.haptics.extend(std::mem::take(&mut cold.haptics));
     }
@@ -68,6 +72,7 @@ impl EndOfFrameRequests {
         self.open_paths.extend(other.open_paths);
         self.open_with_paths.extend(other.open_with_paths);
         self.trash_paths.extend(other.trash_paths);
+        self.quick_look_paths.extend(other.quick_look_paths);
         self.look_ups.extend(other.look_ups);
         self.haptics.extend(other.haptics);
     }
@@ -77,6 +82,7 @@ impl EndOfFrameRequests {
             && self.open_paths.is_empty()
             && self.open_with_paths.is_empty()
             && self.trash_paths.is_empty()
+            && self.quick_look_paths.is_empty()
             && self.look_ups.is_empty()
             && self.haptics.is_empty()
         {
@@ -87,6 +93,7 @@ impl EndOfFrameRequests {
         cold.open_paths.extend(self.open_paths);
         cold.open_with_paths.extend(self.open_with_paths);
         cold.trash_paths.extend(self.trash_paths);
+        cold.quick_look_paths.extend(self.quick_look_paths);
         cold.look_ups.extend(self.look_ups);
         cold.haptics.extend(self.haptics);
     }
@@ -101,6 +108,13 @@ impl RuntimeCore {
             || self.frame.pending.frame_work()
             || self.patch_pending()
             || self.commit.retained.has_pending_live()
+    }
+
+    /// Whether uncommitted app-state changes may make the retained `RowSource` stale.
+    #[inline]
+    #[doc(hidden)] pub fn prefix_hydration_state_untrusted(&self) -> bool {
+        self.commit.state_dirty || self.commit.row_source_untrusted
+            || self.scroll_tell_pending() || self.commit.retained.has_pending_live()
     }
 
     /// Like [`Self::needs_commit`], excluding pending pure instant vertical `scroll_offsets` so
@@ -124,6 +138,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn try_route_pending_pose_scroll(&mut self, app: &mut dyn AppDriver) -> bool {
         if self.needs_commit_excluding_pose_scroll()
             || self.commit.relayout
+            || self.paint.repaint_pending
             || self.has_pending_input()
             || self.live_pending()
             || !self.frame.pending.is_only_instant_vertical_scroll_offsets()
@@ -158,7 +173,7 @@ impl RuntimeCore {
             let Some(vi) = self.scroll_viewport_on(&r.key, false, true) else {
                 return false;
             };
-            if self.tree.nodes[vi].id != armed.root_node {
+            if self.tree.node(vi).id != armed.root_node {
                 return false;
             }
             let Some(raw_y) = r.y else { return false };
@@ -197,6 +212,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn stale(&self) -> bool {
         self.needs_commit()
             || self.commit.relayout
+            || self.paint.repaint_pending
             || self.mounts_pending()
             || !self.frame.queue.is_empty()
             || hooks::paint::image_resume_pending(&self.paint)
@@ -287,7 +303,7 @@ impl RuntimeCore {
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     pub fn invalidate(&mut self) {
-        self.commit.dirty = true;
+        self.commit.dirty = true; self.commit.note_state_mutated();
     }
 
     /// Enables recording `Tracked` and `Selector` reads during each committing root `view()`
@@ -722,17 +738,7 @@ impl RuntimeCore {
         let deferred = EndOfFrameRequests::take_from(tx);
         self.latch_requests(app, tx);
         deferred.restore_into(tx);
-        let tracing = self.tracing();
-        self.motion.capture_flights(
-            &self.tree,
-            &mut self.paint,
-            &mut self.text,
-            self.env.scale,
-            self.viewport,
-            self.t,
-            tracing,
-            tx,
-        );
+        self.capture_flights_from_tx(tx);
         match self.commit.pending_settle() {
             commit::PendingSettle::PinBottom => tx.settle(),
             commit::PendingSettle::KeepScroll => {

@@ -179,11 +179,18 @@ fn scanner_rejects_hvgl_and_empty_name_id_16_without_falling_back_to_name_id_1()
     ));
     assert!(scan::scan_blob(&empty_16, SourceId::new(1), None).is_empty());
 
-    // HVGL table rejects the face.
+    // HVGL-only face is accepted on Apple targets (CoreText rasterizer) and rejected elsewhere.
     let hvgl = FontBlob::from_vec(build_synthetic_sfnt(
         &[(1, 0x0409, "HvglFam")],
         Some((*b"hvgl", vec![0u8; 16])),
     ));
+    #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+    {
+        let hvgl_scanned = scan::scan_blob(&hvgl, SourceId::new(2), None);
+        assert_eq!(hvgl_scanned.len(), 1);
+        assert_eq!(hvgl_scanned[0].family_name, "HvglFam");
+    }
+    #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
     assert!(scan::scan_blob(&hvgl, SourceId::new(2), None).is_empty());
 }
 
@@ -430,6 +437,61 @@ fn fontconfig_ffi_masks_fc_index_low_16_bits_and_has_all_161_sorted_script_sampl
     assert!(script_sample(Script::from_bytes(*b"Ital")).is_some());
     assert!(script_sample(Script::from_bytes(*b"Brah")).is_some());
     assert!(script_sample(Script::from_bytes(*b"Zanb")).is_some());
+}
+
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+#[test]
+fn fontconfig_ffi_arab_hebr_samples_and_otlayout_candidate_selection() {
+    use crate::fonts::system_fonts::fontconfig_ffi::{
+        FALLBACK_SORT_TRIM, capability_has_otlayout, script_sample, select_fallback_candidate,
+    };
+
+    assert_eq!(FALLBACK_SORT_TRIM, 0, "script fallback must use untrimmed FcFontSort (trim = 0)");
+
+    let arab = script_sample(Script::from_bytes(*b"Arab")).expect("Arab sample");
+    assert_eq!(arab, "ابتثجحخدذرزسشصضطظعغفقكلمنهوي");
+    assert_eq!(arab.chars().count(), 28);
+    assert!(arab.chars().all(|c| ('\u{0621}'..='\u{064A}').contains(&c)));
+    assert!(arab.chars().all(|c| !('\u{0600}'..='\u{061A}').contains(&c)));
+
+    let hebr = script_sample(Script::from_bytes(*b"Hebr")).expect("Hebr sample");
+    assert_eq!(hebr, "אבגדהוזחטיכלמנסעפצקרשת");
+    assert!(hebr.chars().all(|c| ('\u{05D0}'..='\u{05EA}').contains(&c)));
+    assert!(hebr.chars().all(|c| !('\u{0591}'..='\u{05C7}').contains(&c)));
+
+    assert!(capability_has_otlayout("otlayout:arab", "arab"));
+    assert!(capability_has_otlayout("otlayout:DFLT otlayout:arab otlayout:latn", "arab"));
+    assert!(capability_has_otlayout("  otlayout:latn\totlayout:arab\n", "arab"));
+    for bad in [
+        "", "   ", "arab", "otlayout:", "otlayout:arabic", "otlayout:arab2", "otlayout:xarab",
+        "otlayout:arab:ext", "notlayout:arab", "otlayout:latn otlayout:deva",
+    ] {
+        assert!(!capability_has_otlayout(bad, "arab"), "must reject: {bad:?}");
+    }
+    assert!(!capability_has_otlayout("otlayout:arab", ""));
+    assert!(!capability_has_otlayout("otlayout:", ""));
+
+    // Full-coverage otlayout:arab beats earlier full-coverage shaping-less Unifont; skips absent bitmap.
+    assert_eq!(
+        select_fallback_candidate([(None, true, 28), (Some(0), false, 28), (Some(1), true, 28), (Some(2), true, 28)], 28, true),
+        Some(1),
+    );
+    // Earlier excluded bitmap family skipped in favor of eligible TrueType family.
+    assert_eq!(select_fallback_candidate([(None, false, 28), (Some(3), false, 28)], 28, false), Some(3));
+    // Partial-coverage otlayout:arab (5/28) must not override full-coverage plain font (28/28).
+    assert_eq!(select_fallback_candidate([(Some(0), false, 28), (Some(1), true, 5)], 28, true), Some(0));
+    // When no font covers all 28, highest coverage wins; ties break in favor of otlayout:arab.
+    assert_eq!(select_fallback_candidate([(Some(0), false, 20), (Some(1), true, 10)], 28, true), Some(0));
+    assert_eq!(select_fallback_candidate([(Some(0), false, 20), (Some(1), true, 20)], 28, true), Some(1));
+    // Fall back to first present candidate when none advertise otlayout:arab; empty/absent -> None.
+    assert_eq!(select_fallback_candidate([(None, false, 28), (Some(3), false, 28), (Some(4), false, 28)], 28, true), Some(3));
+    assert_eq!(select_fallback_candidate([], 28, true), None);
+    assert_eq!(select_fallback_candidate([(None, true, 28), (None, false, 28)], 28, true), None);
+    // Without otlayout preference, equal coverage preserves Fontconfig sort order.
+    assert_eq!(select_fallback_candidate([(None, true, 28), (Some(0), false, 28), (Some(1), true, 28)], 28, false), Some(0));
+    // Unknown script (sample_len = 0) still respects otlayout preference and Fontconfig order.
+    assert_eq!(select_fallback_candidate([(Some(0), false, 0), (Some(1), true, 0)], 0, true), Some(1));
+    assert_eq!(select_fallback_candidate([(Some(0), false, 0), (Some(1), true, 0)], 0, false), Some(0));
 }
 
 /// Builds a synthetic SFNT with configurable `OS/2.fsSelection`, `post.italicAngle`, and optional

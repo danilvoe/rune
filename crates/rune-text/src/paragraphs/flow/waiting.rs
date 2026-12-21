@@ -21,6 +21,8 @@ pub(in crate::paragraphs) struct WaitingLine {
     pub start_col: u32,
     pub line_adv: f32,
     pub hanging: f32,
+    /// Hanging indent before this visual line (device px; `0.0` on a source line's first).
+    pub indent: f32,
     pub src_start: usize,
     pub src_end: usize,
 }
@@ -35,6 +37,7 @@ struct RtlCluster {
 
 #[inline]
 pub(super) fn advance_range(ascii: &AsciiLine, line_bytes: &[u8], start: usize, end: usize) -> f32 {
+    if !line_bytes.is_ascii() { return lazy::latin1_advance_sum(ascii, &line_bytes[start..end], line_bytes.get(end..)); }
     let mut sum = 0.0f32;
     for i in start..end {
         sum += ascii.char_advance(line_bytes[i], line_bytes.get(i + 1).copied());
@@ -49,6 +52,7 @@ pub(super) const MAX_RANGE_SHAPED_LINES: usize = 64;
 /// `layout::cursor::selection::range_boxes_unclamped` (full-line `f32` advance vs `f64` cluster sum).
 #[inline]
 fn ltr_span_x(pl: &ParagraphLayout, p: &Piece<'_>, ascii: &AsciiLine, bytes: &[u8], ra: usize, rb: usize, budget: &mut usize) -> (f32, f32) {
+    if !bytes.is_ascii() { return lazy::latin1_span_x(ascii, bytes, ra, rb, pl.newline, |la| line_x_offset(pl, p, bytes, ascii, la)); }
     // Keep 1 slot reserved so a huge multi-line selection still shapes its trailing partial-line endpoint.
     // Skip the fallback cache when this line's slot is exhausted so intervening caret/hit queries
     // cannot alter selection geometry by warming or evicting `adv_cache`.
@@ -108,7 +112,7 @@ pub(super) fn make_waiting_line(
     } else {
         (y, y + height, y, y + height)
     };
-    WaitingLine { line, start, end, y, height, box_top, box_bottom, caret_top, caret_bottom, soft_wrap_end: false, start_col: 0, line_adv: 0.0, hanging: 0.0, src_start: start, src_end: end }
+    WaitingLine { line, start, end, y, height, box_top, box_bottom, caret_top, caret_bottom, soft_wrap_end: false, start_col: 0, line_adv: 0.0, hanging: 0.0, indent: 0.0, src_start: start, src_end: end }
 }
 
 /// Resolves the waiting line holding document byte `at` (with `side` affinity) inside unshaped piece `p`.
@@ -467,6 +471,7 @@ fn line_x_at(
         let (x0, clusters) = rtl_visual_clusters(pl, p, bytes, &lazy.ascii);
         return Some(rtl_caret_x(&clusters, x0, col));
     }
+    if !bytes.is_ascii() { return Some(lazy::latin1_line_x_at(&lazy.ascii, bytes, None, col, |la| line_x_offset(pl, p, bytes, &lazy.ascii, la))); }
     let shaped = lazy.ascii.shaped_ltr_advances(bytes, None);
     let line_adv = shaped.as_ref().map_or_else(|| advance_range(&lazy.ascii, bytes, 0, bytes.len()), |s| s.1);
     let mut cx = line_x_offset(pl, p, bytes, &lazy.ascii, line_adv);
@@ -515,6 +520,7 @@ fn hit_on_line(
         let (x0, clusters) = rtl_visual_clusters(pl, p, bytes, &lazy.ascii);
         return Some(rtl_hit(&clusters, wl, x0, x));
     }
+    if !bytes.is_ascii() { return Some(lazy::latin1_hit_on_line(&lazy.ascii, bytes, None, wl.start, wl.end, x, |la| line_x_offset(pl, p, bytes, &lazy.ascii, la))); }
     let shaped = lazy.ascii.shaped_ltr_advances(bytes, None);
     let line_adv = shaped.as_ref().map_or_else(|| advance_range(&lazy.ascii, bytes, 0, bytes.len()), |s| s.1);
     let x0 = line_x_offset(pl, p, bytes, &lazy.ascii, line_adv);

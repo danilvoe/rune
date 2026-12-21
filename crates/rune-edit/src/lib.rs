@@ -244,6 +244,7 @@ impl std::hash::Hash for TextEdit {
 }
 
 impl Drop for TextEdit {
+    #[inline(never)]
     fn drop(&mut self) {
         wipe(&mut self.text);
         self.composition.clear_for_drop();
@@ -476,9 +477,9 @@ impl TextEdit {
     }
 
     /// Like [`Self::refresh_view_snapshot_into`], and when this field is a non-empty plain
-    /// direct-display field (and `dst` is non-secure), fingerprints the live copied bytes during
-    /// the copy so downstream view sync skips a second full-text pass while still catching
-    /// out-of-band `pub TextEdit.text` writes.
+    /// direct-display field (and `dst` is non-secure), fingerprints the live bytes during the
+    /// copy (or during a fused read-only equality check when `dst.text` already equals
+    /// `self.text`, skipping clearing and rewriting) while catching out-of-band `text` writes.
     #[doc(hidden)]
     pub fn refresh_view_snapshot_certified_into(&self, dst: &mut TextEdit) {
         self.refresh_view_snapshot_inner(dst, true);
@@ -527,10 +528,11 @@ impl TextEdit {
             quote_style,
             drag_anchor: _,
         } = self;
-        let should_shrink =
-            dst.text.capacity() > 65_536 && dst.text.capacity() > text.len().saturating_mul(4);
-        let should_grow = dst.text.capacity() < text.len();
+        let old_cap = dst.text.capacity();
+        let should_shrink = old_cap > 65_536 && old_cap > text.len().saturating_mul(4);
+        let should_grow = old_cap < text.len();
         let certified_hash = if should_shrink || should_grow {
+            let grow_wiped = secure::can_grow_wiped_snapshot(should_grow, dst.text.is_empty() || dst.content_rev.is_pooled(), old_cap, text.len());
             wipe(&mut dst.text);
             let next_cap = if text.is_empty() {
                 0
@@ -541,15 +543,19 @@ impl TextEdit {
             } else {
                 text.len().saturating_mul(2).max(64)
             };
-            let mut next = String::with_capacity(next_cap);
-            let hash = if should_certify {
-                Some(copy_and_hash_str(text, &mut next))
+            if grow_wiped {
+                dst.text.reserve_exact(next_cap);
+                if should_certify { Some(copy_and_hash_str(text, &mut dst.text)) } else { dst.text.push_str(text); None }
             } else {
-                next.push_str(text);
-                None
-            };
-            dst.text = next;
-            hash
+                let mut next = String::with_capacity(next_cap);
+                let hash = if should_certify { Some(copy_and_hash_str(text, &mut next)) } else { next.push_str(text); None };
+                dst.text = next;
+                hash
+            }
+        } else if should_certify && let Some(hash) = secure::eq_and_hash_bytes(text.as_bytes(), dst.text.as_bytes()) {
+            Some(hash)
+        } else if !should_certify && dst.text.as_bytes() == text.as_bytes() {
+            None
         } else {
             dst.text.clear();
             if should_certify {
@@ -603,9 +609,9 @@ impl TextEdit {
         dst.drag_anchor.clear();
     }
 
-    /// Clears every field of a non-secure detached snapshot for pooled reuse while retaining only
-    /// `self.text`'s heap capacity and `self.identity`. Returns `false` without modifying `self`
-    /// if `self.secure` is set so the caller drops and zeroizes it immediately.
+    /// Clears every non-text field of a non-secure detached snapshot (including any cached or
+    /// certified hash) while keeping `self.text` bytes, heap capacity, and `self.identity`.
+    /// Returns `false` unchanged if `self.secure` is set so the caller drops and zeroizes it.
     #[doc(hidden)]
     pub fn reset_for_non_secure_pool(&mut self) -> bool {
         if self.secure {
@@ -613,7 +619,7 @@ impl TextEdit {
         }
         self.cancel_composition();
         let Self {
-            text,
+            text: _,
             anchor,
             focus,
             secondary,
@@ -649,7 +655,7 @@ impl TextEdit {
             quote_style,
             drag_anchor,
         } = self;
-        text.clear();
+        // Keep `text` intact so matching refreshes skip clear/copy; drop and resize still wipe.
         *anchor = 0;
         *focus = 0;
         *secondary = Vec::new();
@@ -670,7 +676,7 @@ impl TextEdit {
         *allowed_marks = None;
         *allowed_blocks = None;
         *edited_tag = EditedTag(false);
-        content_rev.reset();
+        content_rev.reset_for_pool();
         *column = Column::Free;
         *affinity = Affinity::Downstream;
         *dir = FieldDir::default();

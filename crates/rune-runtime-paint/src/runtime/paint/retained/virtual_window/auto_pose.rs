@@ -83,8 +83,10 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
         h
     }
 
-    /// Read-only check matching `close_ineligible_memo` for an implicit auto-armed virtual
-    /// scrollport so an ineligible viewport stays off the auto-pose path while its memo is live.
+    /// Read-only check matching `close_ineligible_memo` (including its scrollport-scoped
+    /// `(env, digest)` verification across unrelated `nodes_gen` bumps) for an implicit auto-armed
+    /// virtual scrollport so an ineligible viewport stays off the auto-pose path while its memo is
+    /// live and re-probes immediately when its environment or subtree changes.
     fn close_ineligible_memo_for_auto(
         &self,
         vp_idx: usize,
@@ -95,29 +97,39 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
         let exact_f64 = st.offset + f64::from(st.slack.height());
         let (drawn_y, _) = st.drawn.draw(exact_f64, st.offset, st.pinned(), self.env.scale);
         let baked_offset = Vec2::new(0.0, drawn_y as f32);
-        let commit_gen = self.commit.commit_gen();
+        let viewport_bits = [self.viewport.0.to_bits(), self.viewport.1.to_bits()];
         let nodes_gen = self.tree.nodes_gen();
-        let hit = self
+        let m = self
             .paint
-            .keep.or_init()
+            .keep
+            .or_init()
             .retained
             .close_ineligible
             .iter()
             .flatten()
+            .copied()
             .find(|m| {
                 m.id == id
-                    && m.commit_gen == commit_gen
-                    && m.nodes_gen == nodes_gen
+                    && m.viewport_bits == viewport_bits
                     && (baked_offset.x - m.scroll_offset[0]).abs() < m.half_span[0]
                     && (baked_offset.y - m.scroll_offset[1]).abs() < m.half_span[1]
-            })
-            .map(|m| (m.traits, m.reason))?;
+            })?;
+        if let Some((saved_env, saved_digest)) = self.close_memo_digest_for(id) {
+            if saved_env != self.close_ineligible_memo_env(vp_idx)
+                || (m.nodes_gen != nodes_gen
+                    && saved_digest != self.close_ineligible_memo_digest(vp_idx))
+            {
+                return None;
+            }
+        } else if m.nodes_gen != nodes_gen {
+            return None;
+        }
         if let Some(saved_key) = self.chrome_memo_key_for(id)
             && saved_key != self.scroll_chrome_memo_key(vp_idx)
         {
             return None;
         }
-        Some(hit)
+        Some((m.traits, m.reason))
     }
 
     /// Whether `vp_idx`'s subtree has recorded `HAS_UNBOXED_SHAPE` for `nodes_gen`, or on a cold
@@ -150,6 +162,9 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
         &self,
         vp_idx: usize,
     ) -> bool {
+        if crate::runtime::paint::spatial::spatial_nodes_enabled() {
+            return false;
+        }
         let Some(n) = self.tree.nodes.get(vp_idx) else { return false };
         if self.host.renderer_kind.is_cpu()
             || n.hidden()
@@ -238,7 +253,15 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
             if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, false); }
             return;
         }
-        if self.commit.virtuals.is_empty() || self.host.renderer_kind.is_cpu() {
+        // When `RUNE_SPATIAL_NODES` is active, implicit virtual scrollports use 48 B GPU
+        // `SpatialNode` offsets instead of auto-`PoseOnly` capture, avoiding
+        // `retained_retry_frames` while keeping explicit `El::retained_layer()` handled above.
+        // `has_explicit` is false here, so `clear(self, true)` clears any stale flag auto-pose set
+        // (matching `is_cpu()`) and lets `begin_spatial_frame` / `build.rs` skip retained retries.
+        if crate::runtime::paint::spatial::spatial_nodes_enabled()
+            || self.commit.virtuals.is_empty()
+            || self.host.renderer_kind.is_cpu()
+        {
             if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, true); }
             return;
         }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::engine::ascii_table::{AsciiShapeTable, UNBOUNDED_ADVANCE};
 
-pub(super) use super::fallback::AsciiFallbackFace;
+pub(crate) use super::fallback::AsciiFallbackFace;
 #[cfg(test)]
 pub(super) use super::fallback::take_fallback_shape_calls;
 
@@ -229,7 +229,8 @@ pub(crate) struct AsciiShapePlan {
     pub(crate) letter_spacing: f32,
     pub(crate) word_spacing: f32,
     pub(crate) has_kern: bool,
-    pub(super) face: Option<Box<AsciiFallbackFace>>,
+    pub(crate) face: Option<Box<AsciiFallbackFace>>,
+    pub(super) latin1: OnceCell<Option<Box<crate::engine::ascii_table::Latin1Table>>>,
 }
 
 impl AsciiShapePlan {
@@ -249,7 +250,24 @@ impl AsciiShapePlan {
             return None;
         }
         let has_kern = table.has_any_kerning();
-        Some(Self { table, px_scale, letter_spacing, word_spacing, has_kern, face })
+        Some(Self { table, px_scale, letter_spacing, word_spacing, has_kern, face, latin1: OnceCell::new() })
+    }
+
+    #[inline]
+    pub(crate) fn advance_bounds(&self) -> Option<&crate::engine::ascii_table::AdvanceBounds> {
+        if let Some(cached) = self.table.advance_bounds_state() { return cached; }
+        self.face.as_deref()?.advance_bounds(&self.table)
+    }
+
+    #[inline]
+    pub(crate) fn max_x_advance(&self) -> Option<&[i32; 95]> {
+        self.advance_bounds().map(|b| &b.max)
+    }
+
+    pub(super) fn latin1(&self) -> Option<&crate::engine::ascii_table::Latin1Table> {
+        self.latin1
+            .get_or_init(|| super::latin1::build_verified_latin1(self).map(Box::new))
+            .as_deref()
     }
 
     #[inline]
@@ -498,6 +516,29 @@ impl AsciiLine {
         self.char_advance(b, next)
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn box_bounds(&self) -> [f32; 2] { self.box_bounds }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn waiting_ltr_advances(&self, words: &str) -> Option<(Rc<[f32]>, f32)> {
+        self.shaped_ltr_advances(words.as_bytes(), None)
+    }
+
+    /// Streams `(byte_start, byte_len, advance_px)` for each character of a deferred UTF-8 waiting
+    /// line slice (ASCII or verified precomposed Latin-1), returning `false` if any character cannot
+    /// be measured without shaping.
+    #[doc(hidden)]
+    pub fn for_each_waiting_char_advance(
+        &self,
+        words: &str,
+        after: Option<&str>,
+        f: impl FnMut(usize, usize, f32) -> bool,
+    ) -> bool {
+        super::latin1::for_each_char_advance(self, words.as_bytes(), after.map(str::as_bytes), f)
+    }
+
     /// Device-px advance of printable ASCII byte `b` followed by `next` in LTR order.
     #[inline]
     pub(crate) fn char_advance(&self, b: u8, next: Option<u8>) -> f32 {
@@ -571,7 +612,7 @@ impl AsciiLine {
     fn fallback_one_line_width(&self, bytes: &[u8]) -> Option<f32> {
         if bytes.len() > MAX_FALLBACK_BOUND_BYTES { return None; }
         let p = self.shape_plan.as_ref()?;
-        let max_adv = p.table.max_x_advance()?;
+        let max_adv = p.max_x_advance()?;
         let (ls, ws) = (f64::from(p.letter_spacing.max(0.0)), f64::from(p.word_spacing.max(0.0)));
         let (mut units, mut extra) = (0_i64, 0.0_f64);
         for &b in bytes {
@@ -611,6 +652,32 @@ impl AsciiLine {
         printable_known: bool,
         pairs: Option<&AsciiPairCache>,
     ) -> Option<(f32, f32)> {
+        self.one_line_with_pairs_inner(words, max_width, floor, printable_known, pairs, false)
+    }
+
+    /// Like [`Self::one_line_with_pairs`], failing closed (`None`) for rows rejected by
+    /// `AsciiShapeTable::can_shape` instead of returning the conservative `max_x_advance` upper
+    /// bound, so width rebreaks preserve exact `width` and `full_width` parity.
+    pub(in crate::paragraphs) fn one_line_with_pairs_exact(
+        &self,
+        words: &str,
+        max_width: Option<f32>,
+        floor: f32,
+        printable_known: bool,
+        pairs: Option<&AsciiPairCache>,
+    ) -> Option<(f32, f32)> {
+        self.one_line_with_pairs_inner(words, max_width, floor, printable_known, pairs, true)
+    }
+
+    fn one_line_with_pairs_inner(
+        &self,
+        words: &str,
+        max_width: Option<f32>,
+        floor: f32,
+        printable_known: bool,
+        pairs: Option<&AsciiPairCache>,
+        require_exact_width: bool,
+    ) -> Option<(f32, f32)> {
         let bytes = words.as_bytes();
         let table = self.shape_table();
         if table.is_none() && !matches!(self.fast_break, AsciiFastBreak::Unconditional) {
@@ -621,6 +688,7 @@ impl AsciiLine {
             if let Some(table) = table {
                 let mask = printable_ascii_mask(bytes)?;
                 if table.can_shape(bytes, mask, true, true) { return Some((self.height, floor)); }
+                if require_exact_width { return None; }
                 let w = self.fallback_one_line_width(bytes)?;
                 return Self::fits_one_line(w, max_width).then_some((self.height, w));
             }
@@ -690,6 +758,7 @@ impl AsciiLine {
             }
         }
         if let Some(table) = table && !table.can_shape(bytes, mask, true, true) {
+            if require_exact_width { return None; }
             w = self.fallback_one_line_width(bytes)?;
         }
         Self::fits_one_line(w, max_width).then_some((self.height, w))

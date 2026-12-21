@@ -1,12 +1,14 @@
 //! Partial-frame run culling: for each damage rectangle, the ascending unit ranges that reach it
 //! (a pixel wider still), bridging short gaps of plain instances into one draw.
 
-use super::bounds::{collapsed_layer_scope_bounds, is_plain_inline_layer};
+use super::bounds::{collapsed_layer_scope_bounds_with_spatial, is_plain_inline_layer};
+use super::spatial::{has_active_spatial, spatial_unit_bounds};
 use super::{
     Cull, Instance, Kind, MAX_RECTS, Runs, UNIT_BLOCK, UnitBlock, Units, hash_block_geom,
-    hash_block_layers, layer_scope_bounds, rect_empty, rect_to_u32, unit_bounds,
+    hash_block_layers, layer_scope_bounds_with_spatial, rect_empty, rect_to_u32, unit_bounds,
 };
-use crate::NO_CLIP;
+use crate::{NO_CLIP, SpatialNode};
+use crate::upload::prefix::UploadCleanSpan;
 
 const GAP_BRIDGE_MAX: u32 = 16;
 
@@ -53,6 +55,7 @@ fn step_inline_marker(
     unit: &std::ops::Range<u32>,
     b: &[i32; 4],
     inline_clips: &mut Vec<[i32; 4]>,
+    apply_inline_clips: bool,
 ) -> bool {
     if !rect_empty(b) || unit.end - unit.start != 1 {
         return false;
@@ -60,16 +63,20 @@ fn step_inline_marker(
     let inst = &instances[unit.start as usize];
     match inst.kind() {
         Some(Kind::Layer) => {
-            let clip = inline_clip_i32(inst.clip);
-            let eff = match inline_clips.last() {
-                Some(outer) => rect_intersect(outer, &clip),
-                None => clip,
-            };
-            inline_clips.push(eff);
+            if apply_inline_clips {
+                let clip = inline_clip_i32(inst.clip);
+                let eff = match inline_clips.last() {
+                    Some(outer) => rect_intersect(outer, &clip),
+                    None => clip,
+                };
+                inline_clips.push(eff);
+            }
             true
         }
         Some(Kind::LayerEnd) => {
-            inline_clips.pop();
+            if apply_inline_clips {
+                inline_clips.pop();
+            }
             true
         }
         _ => false,
@@ -96,6 +103,7 @@ fn cull_runs_single(
     units: &[(std::ops::Range<u32>, [i32; 4])],
     r: [i32; 4],
     always: &[u32],
+    apply_inline_clips: bool,
     rect_runs: &mut Vec<std::ops::Range<u32>>,
 ) -> bool {
     rect_runs.clear();
@@ -106,7 +114,7 @@ fn cull_runs_single(
     let mut inline_clips: Vec<[i32; 4]> = Vec::new();
     for (unit, b) in units {
         let in_always = advance_always(always, &mut always_idx, unit);
-        if step_inline_marker(instances, unit, b, &mut inline_clips) {
+        if step_inline_marker(instances, unit, b, &mut inline_clips, apply_inline_clips) {
             can_bridge = false;
             continue;
         }
@@ -156,6 +164,7 @@ fn cull_runs_chunk(
     units: &[(std::ops::Range<u32>, [i32; 4])],
     rects: &[[i32; 4]],
     always: &[u32],
+    apply_inline_clips: bool,
     runs: &mut [Vec<std::ops::Range<u32>>],
 ) -> bool {
     debug_assert!(rects.len() >= 2 && rects.len() <= MAX_RECTS && rects.len() == runs.len());
@@ -179,7 +188,7 @@ fn cull_runs_chunk(
 
     for (unit, b) in units {
         let in_always = advance_always(always, &mut always_idx, unit);
-        if step_inline_marker(instances, unit, b, &mut inline_clips) {
+        if step_inline_marker(instances, unit, b, &mut inline_clips, apply_inline_clips) {
             bridge_mask = 0;
             continue;
         }
@@ -251,6 +260,18 @@ pub fn cull_runs_into(
     runs: &mut Runs,
     spare: &mut Runs,
 ) -> bool {
+    cull_runs_into_with_clips(instances, units, rects, always, true, runs, spare)
+}
+
+pub(super) fn cull_runs_into_with_clips(
+    instances: &[Instance],
+    units: &[(std::ops::Range<u32>, [i32; 4])],
+    rects: &[[i32; 4]],
+    always: &[u32],
+    apply_inline_clips: bool,
+    runs: &mut Runs,
+    spare: &mut Runs,
+) -> bool {
     debug_assert!(units.windows(2).all(|w| w[0].0.end <= w[1].0.start));
     debug_assert!(units.iter().all(|(u, _)| u.start < u.end));
     debug_assert!(always.windows(2).all(|w| w[0] <= w[1]));
@@ -265,14 +286,14 @@ pub fn cull_runs_into(
     }
     match rects {
         [] => false,
-        [only] => cull_runs_single(instances, units, *only, always, &mut runs[0]),
+        [only] => cull_runs_single(instances, units, *only, always, apply_inline_clips, &mut runs[0]),
         _ => {
             let mut has_layer = false;
             for (rc, runc) in rects.chunks(MAX_RECTS).zip(runs.chunks_mut(MAX_RECTS)) {
                 has_layer |= if rc.len() == 1 {
-                    cull_runs_single(instances, units, rc[0], always, &mut runc[0])
+                    cull_runs_single(instances, units, rc[0], always, apply_inline_clips, &mut runc[0])
                 } else {
-                    cull_runs_chunk(instances, units, rc, always, runc)
+                    cull_runs_chunk(instances, units, rc, always, apply_inline_clips, runc)
                 };
             }
             has_layer
@@ -289,40 +310,51 @@ pub fn cull_runs(instances: &[Instance], units: &Units, rects: &[[i32; 4]], alwa
     (rects.iter().map(rect_to_u32).collect(), std::sync::Arc::new(runs), layers)
 }
 
-/// Patches cached per-unit bounds across `unit_blocks[skip_blocks..]`, skipping `hash_block_geom`
-/// on certified leading `[0..skip_blocks)` blocks that are proven bit-identical to the cached
-/// baseline. Returns `Some((dirty_blocks, skipped_blocks))` when every changed block preserved its
-/// layer-marker digest and patched in place, or `None` only when a layer marker changed.
+/// Patches cached per-unit bounds across `unit_blocks`, skipping `hash_block_geom` on any
+/// `UNIT_BLOCK` (or tail block) completely contained within a sorted, verified `clean_spans`
+/// entry proven bit-identical to the cached baseline. Returns `Some((dirty_blocks,
+/// skipped_blocks))` when every changed block preserved its layer-marker digest and patched in
+/// place, or `None` only when a layer marker changed.
 pub(super) fn patch_cached_unit_blocks(
     units: &mut Units,
     unit_blocks: &mut [UnitBlock],
     instances: &[Instance],
     size: (u32, u32),
     has_layers: bool,
-    skip_blocks: usize,
+    clean_spans: &[UploadCleanSpan],
+    spatial_nodes: &[SpatialNode],
+    clip_ancestors: bool,
 ) -> Option<(usize, usize)> {
-    let (total, w, h) = (unit_blocks.len(), size.0 as i32, size.1 as i32);
-    let skip = skip_blocks.min(total);
-    let start_inst = skip.saturating_mul(UNIT_BLOCK).min(instances.len());
-    debug_assert!(
-        instances[..start_inst]
-            .chunks(UNIT_BLOCK)
-            .zip(&unit_blocks[..skip])
-            .all(|(block, slot)| {
-                hash_block_layers(block) == slot.layer_digest
-                    && hash_block_geom(block, slot.layer_digest != 0) == slot.digest
-            }),
-        "CullScratch skipped a leading block whose geometry or layer digest differed from cached units"
-    );
+    let (w, h) = (size.0 as i32, size.1 as i32);
+    let has_spatial = has_active_spatial(spatial_nodes);
+    let mut spatial_cache = None;
     let one_to_one = !has_layers || units.len() == instances.len();
-    let (mut dirty, mut last_layer_unit) = (0usize, None);
-    for (rel, (block, slot)) in instances[start_inst..]
+    let (mut dirty, mut skipped, mut last_layer_unit, mut span_idx) = (0usize, 0usize, None, 0usize);
+    for (b, (block, slot)) in instances
         .chunks(UNIT_BLOCK)
-        .zip(unit_blocks[skip..].iter_mut())
+        .zip(unit_blocks.iter_mut())
         .enumerate()
     {
-        let b = skip + rel;
-        let (start, meta) = (b * UNIT_BLOCK, *slot);
+        let start = b * UNIT_BLOCK;
+        let end = start + block.len();
+        while span_idx < clean_spans.len()
+            && (clean_spans[span_idx].is_empty() || (clean_spans[span_idx].end as usize) <= start)
+        {
+            span_idx += 1;
+        }
+        if let Some(&sp) = clean_spans.get(span_idx)
+            && (sp.start as usize) <= start
+            && end <= (sp.end as usize)
+        {
+            debug_assert!(
+                hash_block_layers(block) == slot.layer_digest
+                    && hash_block_geom(block, slot.layer_digest != 0) == slot.digest,
+                "CullScratch skipped a clean-span block [{start}..{end}) whose geometry or layer digest differed from cached units"
+            );
+            skipped += 1;
+            continue;
+        }
+        let meta = *slot;
         let digest = hash_block_geom(block, meta.layer_digest != 0);
         if digest == meta.digest {
             continue;
@@ -335,6 +367,8 @@ pub(super) fn patch_cached_unit_blocks(
             for (u, inst) in units[start..start + block.len()].iter_mut().zip(block) {
                 u.1 = if has_layers && matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) {
                     [0; 4]
+                } else if has_spatial {
+                    spatial_unit_bounds(inst, w, h, spatial_nodes, clip_ancestors, &mut spatial_cache)
                 } else {
                     unit_bounds(inst, w, h)
                 };
@@ -348,12 +382,14 @@ pub(super) fn patch_cached_unit_blocks(
                 }
                 if range.end - range.start > 1 {
                     if last_layer_unit != Some(u_idx) {
-                        *bounds = layer_scope_bounds(
+                        *bounds = layer_scope_bounds_with_spatial(
                             instances,
                             range.start as usize,
                             range.end as usize,
                             w,
                             h,
+                            spatial_nodes,
+                            clip_ancestors,
                         );
                         last_layer_unit = Some(u_idx);
                     }
@@ -361,6 +397,8 @@ pub(super) fn patch_cached_unit_blocks(
                     let inst = &instances[range.start as usize];
                     *bounds = if matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) {
                         [0; 4]
+                    } else if has_spatial {
+                        spatial_unit_bounds(inst, w, h, spatial_nodes, clip_ancestors, &mut spatial_cache)
                     } else {
                         unit_bounds(inst, w, h)
                     };
@@ -370,7 +408,7 @@ pub(super) fn patch_cached_unit_blocks(
         }
         slot.digest = digest;
     }
-    Some((dirty, skip))
+    Some((dirty, skipped))
 }
 
 /// Retains certified leading `[0..keep_blocks)` units and block digests (stepping back before any
@@ -383,6 +421,8 @@ pub(super) fn rebuild_units_from_prefix(
     size: (u32, u32),
     has_layers: bool,
     skip_blocks: usize,
+    spatial_nodes: &[SpatialNode],
+    clip_ancestors: bool,
 ) -> Result<Option<(usize, bool)>, &'static str> {
     let mut keep_blocks = skip_blocks
         .min(unit_blocks.len())
@@ -460,6 +500,8 @@ pub(super) fn rebuild_units_from_prefix(
     units.truncate(u_split);
     unit_blocks.truncate(keep_blocks);
     let (w, h) = (size.0 as i32, size.1 as i32);
+    let has_spatial = has_active_spatial(spatial_nodes);
+    let mut spatial_cache = None;
     let mut n = start_inst;
     let pop_plain = |len: &mut usize,
                      inline: &[(usize, usize); 64],
@@ -478,7 +520,7 @@ pub(super) fn rebuild_units_from_prefix(
         let inst = &instances[n];
         let kind = inst.kind();
         if kind == Some(Kind::Layer) {
-            if is_plain_inline_layer(inst) {
+            if is_plain_inline_layer(inst) && (!has_spatial || inst.spatial_id() == 0) {
                 let entry = (units.len(), start);
                 if plain_overflow.is_empty() && plain_len < plain_inline.len() {
                     plain_inline[plain_len] = entry;
@@ -500,7 +542,7 @@ pub(super) fn rebuild_units_from_prefix(
                 start
             };
             let Some((end_exclusive, b)) =
-                collapsed_layer_scope_bounds(instances, collapse_start, w, h)
+                collapsed_layer_scope_bounds_with_spatial(instances, collapse_start, w, h, spatial_nodes, clip_ancestors)
             else {
                 units.clear();
                 unit_blocks.clear();
@@ -511,12 +553,20 @@ pub(super) fn rebuild_units_from_prefix(
             continue;
         }
         if kind == Some(Kind::LayerEnd) {
-            let _ = pop_plain(&mut plain_len, &plain_inline, &mut plain_overflow);
+            if pop_plain(&mut plain_len, &plain_inline, &mut plain_overflow).is_none() && has_spatial {
+                units.clear();
+                unit_blocks.clear();
+                return Err("open layer");
+            }
             n += 1;
             units.push((start as u32..n as u32, [0; 4]));
             continue;
         }
-        let b = unit_bounds(inst, w, h);
+        let b = if has_spatial {
+            spatial_unit_bounds(inst, w, h, spatial_nodes, clip_ancestors, &mut spatial_cache)
+        } else {
+            unit_bounds(inst, w, h)
+        };
         n += 1;
         units.push((start as u32..n as u32, b));
     }

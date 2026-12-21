@@ -1,5 +1,5 @@
-//! Plain `N`-child container (`children.len() > MAX_PLAIN_REUSE_CHILDREN`) flattening and
-//! batched sibling recycling.
+//! Plain container (`children.len() > MAX_PLAIN_REUSE_CHILDREN`, or any `<= 4`-child container
+//! with a nested or `memo` child) flattening and batched sibling recycling.
 //!
 //! For owned containers, each child is tested by shared reference via
 //! [`super::try_reuse_plain_same_slot`] first; only dirty or non-reused children are swapped out
@@ -12,8 +12,8 @@
 use super::super::iter::FlattenInput;
 use super::super::*;
 use super::{
-    MAX_PLAIN_REUSE_CHILDREN, MatchedPlainRoot, match_plain_root, record_reused_span,
-    take_reused_node, try_reuse_plain_same_slot,
+    MatchedPlainRoot, is_plain_container, match_plain_root, record_reused_span, take_reused_node,
+    try_reuse_plain_same_slot, try_reuse_plain_same_slot_owned,
 };
 
 #[inline]
@@ -79,6 +79,7 @@ enum ChildPoll<'e> {
 fn begin_plain_container_body<'e>(
     matched: MatchedPlainRoot,
     key: types::NodeKey,
+    handlers: crate::cold::Cold<crate::el::Handlers>,
     role_tag: crate::el::RoleTag,
     vis_flags: crate::el::VisualFlags,
     vis: Visual,
@@ -106,11 +107,9 @@ fn begin_plain_container_body<'e>(
         id: old_id,
         path: types::NodePath::empty(),
         key,
-        handlers: crate::cold::Cold::default(),
+        handlers,
         cold: types::NodeColdSlot::default(),
         vis: Visual::default(),
-        target: [0.0; 4],
-        local: MRect::ZERO,
         taffy: old_taffy,
         epoch: 0,
         flags: node_flags,
@@ -119,7 +118,7 @@ fn begin_plain_container_body<'e>(
         vis_flags,
         hover_within_idx: matched.hw_idx,
         motion_idx: old_motion_idx,
-        inset_idx: types::NodeTables::ZERO_INSET,
+        geom_flags: types::NodeGeomFlags::ZERO,
         layout_flags: old_layout_flags,
         lang_idx: matched.lang_idx,
     });
@@ -210,27 +209,27 @@ impl<'e> PlainContainerFrame<'e> {
             let place = self.env.place(j);
             let poll = match &mut self.children {
                 PlainContainerChildren::Owned(children) => {
-                    let child_ref = &children[j];
-                    if child_ref.children.len() <= MAX_PLAIN_REUSE_CHILDREN
-                        && child_ref.cold.is_empty()
-                        && !child_ref.cold.has_memo()
+                    let child = &mut children[j];
+                    if !is_plain_container(child)
+                        && child.cold.plain_instant_motion().is_some()
+                        && !child.cold.has_memo()
                     {
-                        if let Some(reused) = try_reuse_plain_same_slot(child_ref, place, t) {
+                        if let Some(reused) = try_reuse_plain_same_slot_owned(child, place, t) {
                             ChildPoll::Reused(reused)
                         } else {
-                            let owned = std::mem::replace(&mut children[j], crate::el());
+                            let owned = std::mem::replace(child, crate::el());
                             ChildPoll::Yield(FlattenInput::Owned(owned), false)
                         }
                     } else {
-                        let owned = std::mem::replace(&mut children[j], crate::el());
+                        let owned = std::mem::replace(child, crate::el());
                         ChildPoll::Yield(FlattenInput::Owned(owned), true)
                     }
                 }
                 PlainContainerChildren::Borrowed(children) => {
                     let slice = *children;
                     let child_ref = &slice[j];
-                    if child_ref.children.len() <= MAX_PLAIN_REUSE_CHILDREN
-                        && child_ref.cold.is_empty()
+                    if !is_plain_container(child_ref)
+                        && child_ref.cold.plain_instant_motion().is_some()
                         && !child_ref.cold.has_memo()
                     {
                         if let Some(reused) = try_reuse_plain_same_slot(child_ref, place, t) {
@@ -315,8 +314,7 @@ impl<'e> PlainContainerFrame<'e> {
     }
 }
 
-/// Begins flattening a plain `N`-child container (`children.len() > MAX_PLAIN_REUSE_CHILDREN`)
-/// matching `old_nodes[old_cursor]`.
+/// Begins flattening a plain container (`is_plain_container`) matching `old_nodes[old_cursor]`.
 #[inline]
 #[doc(hidden)] pub fn begin_plain_container_owned(
     mut el: El,
@@ -331,12 +329,14 @@ impl<'e> PlainContainerFrame<'e> {
     let prev_len = t.path_buf.len();
     push_segment(t.path_buf, el.key.as_deref(), at.index);
     let key = el.key.take_node_key();
+    let handlers = std::mem::take(&mut el.handlers);
     let vis = std::mem::take(&mut el.vis);
     let style = std::mem::take(&mut el.style);
     let children = std::mem::take(&mut el.children);
     Ok(begin_plain_container_body(
         matched,
         key,
+        handlers,
         el.role,
         el.vis_flags,
         vis,
@@ -363,6 +363,7 @@ impl<'e> PlainContainerFrame<'e> {
     Some(begin_plain_container_body(
         matched,
         el.key.to_node_key(),
+        el.handlers.clone(),
         el.role,
         el.vis_flags,
         el.vis.clone(),

@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap as StdHashMap;
+use rune_core::HashMap;
 use std::sync::OnceLock;
 
 use rune_motion::NodeId;
@@ -39,7 +39,7 @@ pub struct IdleFastSnapshot {
 pub struct PaintSlotHooks {
     #[doc(hidden)] pub set_keep_off_once: fn(&mut PaintState),
     #[doc(hidden)] pub on_identity_nodes_gen: fn(&mut PaintState, u64, u64),
-    #[doc(hidden)] pub note_same_id_topo: fn(&mut PaintState, u64, u64, usize, bool, &[CleanApplySpan], &[ReusedSpan], &[usize], u64),
+    #[doc(hidden)] pub note_same_id_topo: fn(&mut PaintState, u64, u64, usize, bool, &[CleanApplySpan], &[ReusedSpan], &[usize], &[usize], u64),
     #[doc(hidden)] pub clear_same_id_topo: fn(&mut PaintState),
     #[doc(hidden)] pub carry_painted_rev_epoch: fn(&mut PaintState, NodeId, u32, u32) -> Option<u64>,
     #[doc(hidden)] pub image_resume_pending: fn(&PaintState) -> bool,
@@ -57,7 +57,7 @@ pub struct PaintSlotHooks {
     #[doc(hidden)] pub finish_frame_telemetry: fn(&mut PaintState, bool, bool, bool, u32, u32),
     #[doc(hidden)] pub set_frame_candidates: fn(&mut PaintState, bool, bool, bool),
     #[doc(hidden)] pub has_node_caches: fn(&PaintState) -> bool,
-    #[doc(hidden)] pub invalidate_resident_cache_idle: fn(&mut PaintState, &StdHashMap<u64, u64>),
+    #[doc(hidden)] pub invalidate_resident_cache_idle: fn(&mut PaintState, &HashMap<u64, u64>),
     #[doc(hidden)] pub note_atlas_miss_glyphs: fn(&mut PaintState, bool) -> bool,
     #[doc(hidden)] pub can_reuse_keep_same_frame: fn(&PaintState) -> bool,
     #[doc(hidden)] pub invalidate_idle_and_can_reuse_keep_same_frame: fn(&mut PaintState) -> bool,
@@ -65,6 +65,7 @@ pub struct PaintSlotHooks {
     #[doc(hidden)] pub keep_subtree_end_for_gen: fn(&PaintState, usize, usize, u64) -> Option<usize>,
     #[doc(hidden)] pub on_animated_images_paused_changed: fn(&mut PaintState, bool),
     #[doc(hidden)] pub keep_built_srgb_blend: fn(&PaintState) -> Option<bool>,
+    #[doc(hidden)] pub keep_rec_has_instances: fn(&PaintState, usize, usize) -> bool,
     #[doc(hidden)] pub keep_retained_bytes: fn(&PaintState) -> usize,
     #[doc(hidden)] pub snap_rigid: fn(&mut PaintState, NodeId),
     #[doc(hidden)] pub snap_rigid_x: fn(&mut PaintState, NodeId),
@@ -94,7 +95,7 @@ pub struct PaintSlotHooks {
 pub const DEFAULT_PAINT_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     set_keep_off_once: |_| {},
     on_identity_nodes_gen: |_, _, _| {},
-    note_same_id_topo: |_, _, _, _, _, _, _, _, _| {},
+    note_same_id_topo: |_, _, _, _, _, _, _, _, _, _| {},
     clear_same_id_topo: |_| {},
     carry_painted_rev_epoch: |_, _, _, _| None,
     image_resume_pending: |_| false,
@@ -120,6 +121,7 @@ pub const DEFAULT_PAINT_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     keep_subtree_end_for_gen: |_, _, _, _| None,
     on_animated_images_paused_changed: |_, _| {},
     keep_built_srgb_blend: |_| None,
+    keep_rec_has_instances: |_, _, _| false,
     keep_retained_bytes: |_| 0,
     snap_rigid: |_, _| {},
     snap_rigid_x: |_, _| {},
@@ -175,7 +177,7 @@ fn slot_ops() -> &'static PaintSlotHooks {
 #[inline] #[doc(hidden)] pub fn set_keep_off_once(ps: &mut PaintState) { if ps.keep.as_slot().is_some() { (slot_ops().set_keep_off_once)(ps); } }
 #[inline] #[doc(hidden)] pub fn on_identity_nodes_gen(ps: &mut PaintState, before_gen: u64, after_gen: u64) { if ps.keep.as_slot().is_some() { (slot_ops().on_identity_nodes_gen)(ps, before_gen, after_gen); } }
 #[allow(clippy::too_many_arguments)]
-#[inline] #[doc(hidden)] pub fn note_same_id_topo(ps: &mut PaintState, prev_gen: u64, cur_gen: u64, len: usize, base_clean_epochs: bool, skip_spans: &[CleanApplySpan], reused: &[ReusedSpan], virtual_lists: &[usize], text_fill_gen: u64) { if ps.keep.as_slot().is_some() { (slot_ops().note_same_id_topo)(ps, prev_gen, cur_gen, len, base_clean_epochs, skip_spans, reused, virtual_lists, text_fill_gen); } }
+#[inline] #[doc(hidden)] pub fn note_same_id_topo(ps: &mut PaintState, prev_gen: u64, cur_gen: u64, len: usize, base_clean_epochs: bool, skip_spans: &[CleanApplySpan], reused: &[ReusedSpan], virtual_lists: &[usize], live_nodes: &[usize], text_fill_gen: u64) { if ps.keep.as_slot().is_some() { (slot_ops().note_same_id_topo)(ps, prev_gen, cur_gen, len, base_clean_epochs, skip_spans, reused, virtual_lists, live_nodes, text_fill_gen); } }
 #[inline] #[doc(hidden)] pub fn clear_same_id_topo(ps: &mut PaintState) { if ps.keep.as_slot().is_some() { (slot_ops().clear_same_id_topo)(ps); } }
 #[inline] #[doc(hidden)] pub fn carry_painted_rev_epoch(ps: &mut PaintState, id: NodeId, old_epoch: u32, new_epoch: u32) -> Option<u64> { if ps.fast.as_slot().is_none() { return None; } (slot_ops().carry_painted_rev_epoch)(ps, id, old_epoch, new_epoch) }
 #[inline] #[doc(hidden)] pub fn image_resume_pending(ps: &PaintState) -> bool { ps.fast.as_slot().is_some() && (slot_ops().image_resume_pending)(ps) }
@@ -193,7 +195,7 @@ fn slot_ops() -> &'static PaintSlotHooks {
 #[inline] #[doc(hidden)] pub fn finish_frame_telemetry(ps: &mut PaintState, committed: bool, retained_spliced: bool, view_committed: bool, paint_hits: u32, paint_misses: u32) { if paint_hits != 0 || paint_misses != 0 || ps.keep.as_slot().is_some() { (slot_ops().finish_frame_telemetry)(ps, committed, retained_spliced, view_committed, paint_hits, paint_misses); } }
 #[inline] #[doc(hidden)] pub fn set_frame_candidates(ps: &mut PaintState, quiet: bool, pixels: bool, active_shape: bool) { if quiet || pixels || active_shape || ps.fast.as_slot().is_some() { (slot_ops().set_frame_candidates)(ps, quiet, pixels, active_shape); } }
 #[inline] #[doc(hidden)] pub fn has_node_caches(ps: &PaintState) -> bool { ps.node_caches.as_slot().is_some() && (slot_ops().has_node_caches)(ps) }
-#[inline] #[doc(hidden)] pub fn invalidate_resident_cache_idle(ps: &mut PaintState, resident_caches: &StdHashMap<u64, u64>) { if ps.node_caches.as_slot().is_some() { (slot_ops().invalidate_resident_cache_idle)(ps, resident_caches); } }
+#[inline] #[doc(hidden)] pub fn invalidate_resident_cache_idle(ps: &mut PaintState, resident_caches: &HashMap<u64, u64>) { if ps.node_caches.as_slot().is_some() { (slot_ops().invalidate_resident_cache_idle)(ps, resident_caches); } }
 #[inline] #[doc(hidden)] pub fn note_atlas_miss_glyphs(ps: &mut PaintState, missed_now: bool) -> bool { if !missed_now && ps.fast.as_slot().is_none() { return false; } (slot_ops().note_atlas_miss_glyphs)(ps, missed_now) }
 #[inline] #[doc(hidden)] pub fn can_reuse_keep_same_frame(ps: &PaintState) -> bool { ps.fast.as_slot().is_none() || (slot_ops().can_reuse_keep_same_frame)(ps) }
 #[inline] #[doc(hidden)] pub fn invalidate_idle_and_can_reuse_keep_same_frame(ps: &mut PaintState) -> bool { if ps.fast.as_slot().is_none() { return true; } (slot_ops().invalidate_idle_and_can_reuse_keep_same_frame)(ps) }
@@ -201,6 +203,7 @@ fn slot_ops() -> &'static PaintSlotHooks {
 #[inline] #[doc(hidden)] pub fn keep_subtree_end_for_gen(ps: &PaintState, o: usize, nodes_len: usize, nodes_gen: u64) -> Option<usize> { if ps.keep.as_slot().is_none() { return None; } (slot_ops().keep_subtree_end_for_gen)(ps, o, nodes_len, nodes_gen) }
 #[inline] #[doc(hidden)] pub fn on_animated_images_paused_changed(ps: &mut PaintState, paused: bool) { if !paused || ps.fast.as_slot().is_some() || ps.keep.as_slot().is_some() { (slot_ops().on_animated_images_paused_changed)(ps, paused); } }
 #[inline] #[doc(hidden)] pub fn keep_built_srgb_blend(ps: &PaintState) -> Option<bool> { if ps.keep.as_slot().is_none() { return None; } (slot_ops().keep_built_srgb_blend)(ps) }
+#[inline] #[doc(hidden)] pub fn keep_rec_has_instances(ps: &PaintState, i: usize, nodes_len: usize) -> bool { if ps.keep.as_slot().is_none() { return false; } (slot_ops().keep_rec_has_instances)(ps, i, nodes_len) }
 #[inline] #[doc(hidden)] pub fn keep_retained_bytes(ps: &PaintState) -> usize { if ps.keep.as_slot().is_none() { return 0; } (slot_ops().keep_retained_bytes)(ps) }
 #[inline] #[doc(hidden)] pub fn snap_rigid(ps: &mut PaintState, id: NodeId) { if ps.pixel_snap.as_slot().is_some() { (slot_ops().snap_rigid)(ps, id); } }
 #[inline] #[doc(hidden)] pub fn snap_rigid_x(ps: &mut PaintState, id: NodeId) { if ps.pixel_snap.as_slot().is_some() { (slot_ops().snap_rigid_x)(ps, id); } }

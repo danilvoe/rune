@@ -86,8 +86,14 @@ pub struct LayersCore {
     pub explicit_formats: Vec<rune_gpu::TextureFormat>,
     pub secondary_hdr: bool,
     pub hazards: crate::hash_bits::LayerHazards,
+    /// Monotonic frame sequence fed by hosts/runtime so resize-flight tracking observes skipped frames.
+    pub frame_seq: u64,
     pub top_scopes: Vec<(u32, u32)>,
     pub additive: Option<(rune_gpu::RenderPipeline, rune_gpu::RenderPipeline)>,
+    /// FX-free layer composite overrides populated by `defaults::add_layer_format` (for example
+    /// Windows DX12 WARP `PINNED_SLOT_LAYER` PSOs used by `scaled.rs` without `rune-render-fx`).
+    #[doc(hidden)]
+    pub core_composites: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     pub element_shaders: Option<crate::element_shader::Cache>,
     pub sync_element_shaders: bool,
     pub pending_shaders: Vec<rune_paint::ElementShaderDraw>,
@@ -123,8 +129,10 @@ impl Default for LayersCore {
             explicit_formats: Vec::new(),
             secondary_hdr: false,
             hazards: crate::hash_bits::LayerHazards::default(),
+            frame_seq: 0,
             top_scopes: Vec::new(),
             additive: None,
+            core_composites: Vec::new(),
             element_shaders: None,
             sync_element_shaders: false,
             pending_shaders: Vec::new(),
@@ -246,12 +254,16 @@ impl LayersCore {
 
     #[inline]
     pub(crate) fn set_blur_cohort(&mut self, cohort: &[rune_paint::BlurCohortSlot]) {
+        if self.blur_cohort.as_slice() == cohort {
+            return;
+        }
         self.blur_cohort.clear();
         self.blur_cohort.extend_from_slice(cohort);
     }
 
     #[inline]
     pub(crate) fn clear_blend_and_affine(&mut self) {
+        self.core_composites.clear();
         if let Some(fx) = &mut self.fx {
             fx.clear_blend_and_affine();
         }
@@ -326,6 +338,7 @@ impl LayersCore {
         self.target_binds.clear();
         self.hazards.clear();
         self.top_scopes = Vec::new();
+        self.core_composites.clear();
         if let Some(fx) = &mut self.fx {
             fx.clear_all();
         }
@@ -544,6 +557,7 @@ impl LayersCore {
             .saturating_add(self.effect_backdrops.heap_bytes())
             .saturating_add(vec_cap(&self.explicit_formats))
             .saturating_add(vec_cap(&self.top_scopes))
+            .saturating_add(vec_cap(&self.core_composites))
             .saturating_add(vec_cap(&self.hazards.entries))
             .saturating_add(vec_cap(&self.hazards.scopes))
     }

@@ -14,7 +14,9 @@ use rune_staging::Staging;
 use super::*;
 
 pub mod block_hash;
+pub mod chunks;
 mod compressed;
+mod flat_layers;
 mod head_control;
 pub mod hooks;
 pub mod image_fast;
@@ -23,6 +25,7 @@ pub mod occlude;
 mod page_ring;
 mod pages;
 pub mod prefix;
+mod spatial;
 mod state;
 pub mod surfaces;
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,6 +41,8 @@ pub use block_hash::{
     diff_with_shadow_from, same, write_patched_slots,
 };
 #[doc(hidden)]
+pub use chunks::DrawChunkRef;
+#[doc(hidden)]
 pub use compressed::{BlockGpuTexture, BlockImageState};
 pub use compressed::ImageSlotTexture;
 #[cfg(any(target_os = "macos", target_os = "android"))]
@@ -52,12 +57,15 @@ pub use hooks::{register_block_image, register_image_upload};
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
 pub use prefix::{UploadCleanSpan, UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
+pub(crate) use spatial::SpatialUploadState;
 pub(crate) use state::UPLOADS_GAUGE;
 pub use state::Uploads;
 pub(crate) use write::{ZERO_PROJECTION, globals_fallback_offset};
 
 #[cfg(test)]
 mod prefix_tests;
+#[cfg(test)]
+mod run_bounds_tests;
 #[cfg(test)]
 mod streaming_tests;
 
@@ -133,6 +141,51 @@ pub(crate) fn for_each_excluding_coalesced(
     }
 }
 
+/// Keeps `uploads.run_bounds` synchronized with `(kinds, instances)` across both `Baseline::Shadow`
+/// and `Baseline::Hashes` so draw-time hoisting reads compact `24 B` precomputed boxes instead of
+/// rescanning `128 B` shadow `Instance` slices per draw run. Reuses the unchanged `[0..fc)` prefix
+/// when `uploads.run_bounds` was valid and `first_changed` bounds the earliest differing slot.
+pub(crate) fn sync_run_bounds(
+    uploads: &mut Uploads,
+    kinds: &[draw::RunKind],
+    instances: &[Instance],
+    was_batched: bool,
+    uploaded_any: bool,
+    first_changed: Option<usize>,
+) {
+    let n = kinds.len().min(instances.len());
+    if !was_batched || uploaded_any || !uploads.run_bounds_valid_for(instances.len()) {
+        if was_batched && uploads.run_bounds_trivial && uploads.run_bounds_len == n {
+            return;
+        }
+        if (!was_batched || !uploads.run_bounds_valid)
+            && !draw::runs::hoist::has_multiple_hoist_runs(&kinds[..n])
+        {
+            uploads.run_bounds.clear();
+            uploads.run_bounds_len = n;
+            uploads.run_bounds_valid = false;
+            uploads.run_bounds_trivial = true;
+            return;
+        }
+        if uploads.run_bounds_valid
+            && let Some(fc) = first_changed
+        {
+            draw::runs::hoist::build_run_bounds_from(
+                kinds,
+                instances,
+                fc,
+                uploads.run_bounds_len,
+                &mut uploads.run_bounds,
+            );
+        } else {
+            draw::runs::build_run_bounds(kinds, instances, &mut uploads.run_bounds);
+        }
+        uploads.run_bounds_len = instances.len();
+        uploads.run_bounds_valid = true;
+        uploads.run_bounds_trivial = false;
+    }
+}
+
 impl Renderer {
     /// Test-only: forces `Globals.pad.x = 0.0` so shaders stay on the non-plain-view fallback path
     /// (matching `wgpu::Backend::Gl` / WebGL2 where `DownlevelFlags::VIEW_FORMATS` is absent).
@@ -159,9 +212,10 @@ impl Renderer {
         if flushed_fallback {
             let seq = self.layers.encode_tracker.alloc_seq();
             self.uploads.globals_fallback_sync.on_record(seq);
-            self.layers.encode_tracker.record_encoder(
+            self.layers.encode_tracker.record_encoder_one(
                 encoder,
-                vec![(std::sync::Arc::clone(&self.uploads.globals_fallback_sync), seq)],
+                std::sync::Arc::clone(&self.uploads.globals_fallback_sync),
+                seq,
             );
         }
         self.layers.descriptor_commit.track_outstanding_encoder(encoder, &self.uploads.outstanding_encoders);
@@ -340,12 +394,7 @@ impl Renderer {
                     break;
                 }
             }
-            if need_layers && (has_layer || !self.layers.blur_cohort().is_empty()) {
-                layers_core::fx_hooks::register_layer_shader_effects();
-            }
-            if need_bb && has_bb {
-                layers_core::fx_hooks::register_backdrop_blur();
-            }
+            self.apply_direct_prepare_hooks(need_layers, need_bb, has_layer, has_bb);
         }
         if !self.layers.pending_shaders.is_empty() && element_shader::hooks::get().is_none() {
             element_shader::register_element_shader_render();
@@ -360,10 +409,9 @@ impl Renderer {
         instances: &[Instance],
         viewport: (u32, u32),
     ) {
-        self.register_direct_prepare_hooks(instances);
         // Preserve UI baseline when a Compositor::partial_frames() passes the exact expected UI slice.
         let _ = self.prepare_inner(
-            device, queue, atlas, instances, viewport, false, false, false,
+            device, queue, atlas, instances, viewport, false, false, false, true,
         );
     }
 
@@ -391,7 +439,7 @@ impl Renderer {
                 rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
         let _ = self.prepare_inner(
-            device, queue, atlas, instances, viewport, bytes, true, false,
+            device, queue, atlas, instances, viewport, bytes, true, false, false,
         );
     }
 
@@ -411,7 +459,8 @@ impl Renderer {
                 self.format,
                 rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
-        let _ = self.prepare_inner(device, queue, atlas, instances, viewport, bytes, true, true);
+        let _ =
+            self.prepare_inner(device, queue, atlas, instances, viewport, bytes, true, true, false);
     }
 
     pub fn prepare_with_precision(
@@ -423,7 +472,6 @@ impl Renderer {
         viewport: (u32, u32),
         byte_source: bool,
     ) -> bool {
-        self.register_direct_prepare_hooks(instances);
         self.prepare_inner(
             device,
             queue,
@@ -433,6 +481,7 @@ impl Renderer {
             byte_source,
             false,
             false,
+            true,
         )
     }
 
@@ -462,6 +511,7 @@ impl Renderer {
             false,
             true,
             true,
+            false,
         )
     }
 
@@ -476,6 +526,7 @@ impl Renderer {
         byte_source: bool,
         is_ui: bool,
         retain_cpu: bool,
+        register_hooks: bool,
     ) -> bool {
         self.prepare_inner_impl(
             device,
@@ -488,6 +539,7 @@ impl Renderer {
             retain_cpu,
             false,
             true,
+            register_hooks,
         )
     }
 
@@ -504,116 +556,23 @@ impl Renderer {
         retain_cpu: bool,
         arming_pose: bool,
         allow_lcd_frame: bool,
+        register_hooks: bool,
     ) -> bool {
-        self.uploads.bump_prepare_seq();
-        let retain_cpu = retain_cpu || self.uploads.retain_cpu_for_handover;
-        if !arming_pose {
-            self.disarm_pose();
-        }
-        // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.
-        if self.pinned.is_none() && !self.pinned_building.is_building() {
-            self.start_pinned(device);
-        }
-        self.take_pinned();
-        self.poll_effect_warm();
-        #[cfg(not(target_arch = "wasm32"))]
-        self.maybe_drop_startup_shader_modules(device);
-        #[cfg(feature = "frame-profile")]
-        super::report_pinned();
-        let unsubmitted_flush = self.uploads.unsubmitted_flush.swap(false, Ordering::AcqRel)
-            || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0;
-        let _ = self.submit_pending_fills_synchronized();
-        #[cfg(not(target_arch = "wasm32"))]
-        let host_lost = self.is_host_lost_or_terminal_failed();
-        #[cfg(target_arch = "wasm32")]
-        let host_lost = false;
-        let staging = self.uploads.staging(device, queue);
-        let staging_lost = staging.lost() != self.uploads.lost.0;
-        if staging_lost {
-            self.uploads.lost.0 = staging.lost();
-            self.clear_damage_verified_prefix();
-            self.resend_uploads(atlas);
-        }
-        let atlas_work = rune_present::timing::stage::active()
-            && ((0..atlas.page_count()).any(|p| atlas.page_needs_upload(p))
-                || atlas.has_pending_fills()
-                || atlas.page_rows(0) > self.atlas.height()
-                || self.atlas_pages.len() != atlas.overflow_page_count()
-                || self
-                    .atlas_pages
-                    .iter()
-                    .enumerate()
-                    .any(|(i, (t, _))| atlas.page_rows(i + 1) > t.height())
-                || self.outlines_need_upload(atlas.outlines(), staging_lost));
-        let mut glyph_atlas_stage = if atlas_work {
-            StageGuard::enter(FrameStage::GlyphAtlas)
-        } else {
-            StageGuard::default()
-        };
-        let atlas_structural_gen_before = self.layers.atlas_structural_gen;
-        let bindings_before = self.layers.binding_generation();
-        let prev_atlas_clock = self.uploads.atlas_clock;
-        let atlas_reset = self.uploads.atlas_resets != atlas.resets();
-        if atlas_reset {
-            self.uploads.atlas_resets = atlas.resets();
-            self.uploads.atlas_external_rows.clear();
-        }
-        // Flush CPU-only masks (`COVERAGE_LCD_BGR`), or all Windfoil masks when `cpu_atlas_fills`
-        // is `true`, before page uploads; retain CPU outlines whenever T2T growth copy is off.
-        flush_pre_upload_fills(atlas, self.cpu_atlas_fills);
-        if !self.allow_atlas_t2t_copy { atlas.ensure_cpu_outlines(); }
-        let (atlas_mutated, glyph_dropped_or_replaced, atlas_changed) =
-            self.adopt_windfoil_for_atlas(device, atlas);
-        let pages::GlyphPageSync {
-            atlas_mutated,
-            atlas_overwrote,
-            glyph_dropped_or_replaced,
-            atlas_changed,
-            existing_atlas_changed,
-            pre_pages,
-        } = self.sync_glyph_atlas_pages(
-            device,
-            &staging,
-            atlas,
+        self.uploads.deactivate_chunks();
+        let pages::PreparePreamble {
+            staging,
             staging_lost,
-            retain_cpu,
-            allow_lcd_frame,
-            atlas_mutated,
-            glyph_dropped_or_replaced,
+            unsubmitted_flush,
+            host_lost,
+            atlas_reset,
             atlas_changed,
-        );
-        self.sync_atlas_used_rows(atlas);
-        if !retain_cpu {
-            atlas.release_cpu_pages();
+            atlas_rebound,
+            atlas_structural_gen_before,
+            bindings_before,
+        } = self.prepare_atlas_preamble(device, queue, atlas, retain_cpu, arming_pose, allow_lcd_frame);
+        if atlas_reset {
+            self.uploads.invalidate_chunk_arena();
         }
-        if glyph_dropped_or_replaced {
-            self.layers.prune_stale_glyph_bindings();
-        }
-        let outlines_mutated = self.upload_outlines(device, &staging, atlas);
-        let fills_mutated = !self.cpu_atlas_fills
-            && atlas.has_pending_fills()
-            && crate::outlines::fill_atlas_hooked(self, device, queue, &staging, atlas);
-        self.sync_atlas_page_epochs(atlas, &pre_pages);
-        // Sample `atlas.global_clock()` strictly AFTER uploads/fills complete so real evictions
-        // trip `atlas_evicted` while pure overflow-page appends keep existing glyph pages intact.
-        let atlas_clock_after = atlas.global_clock();
-        let atlas_evicted = atlas_clock_after != prev_atlas_clock;
-        if atlas_evicted {
-            self.uploads.atlas_clock = atlas_clock_after;
-        }
-        let atlas_rebound = atlas_reset
-            || atlas_evicted
-            || existing_atlas_changed
-            || glyph_dropped_or_replaced
-            || atlas_overwrote
-            || self.layers.binding_generation() != bindings_before;
-        if atlas_rebound {
-            self.layers.bump_atlas_structural_gen();
-        } else if atlas_mutated || atlas_changed || outlines_mutated || fills_mutated {
-            self.layers.bump_atlas_content_gen();
-        }
-        Self::release_cpu_outlines(atlas, retain_cpu || self.retains_cpu_outlines());
-        glyph_atlas_stage.end();
         let buffer_reallocated = self.instances.ensure_or_recreate(device, instances.len(), unsubmitted_flush);
         if buffer_reallocated {
             if unsubmitted_flush { self.rotate_compact_glyphs(); }
@@ -630,7 +589,7 @@ impl Renderer {
             .uploads
             .next
             .as_ref()
-            .is_some_and(|(_, patched, expected)| *expected == id && patched.is_some())
+            .is_some_and(|(_, has_patched, expected)| *expected == id && *has_patched)
             && self
                 .uploads
                 .next_prefix
@@ -660,48 +619,58 @@ impl Renderer {
         self.sync_damage_loop_units_after_prepare(self.uploads.patched);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
         self.write_globals_if_needed(device, &staging, viewport, mode, byte_source);
+        self.flush_spatial_if_needed(&staging);
         self.count = instances.len() as u32;
-        self.ground = draw::ground::ground_of(instances.first(), viewport, self.srgb_blend);
+        let flat_buf = (self.uploads.flat_layers_active
+            && self.uploads.flat_layers.len() == instances.len())
+        .then(|| std::mem::take(&mut self.uploads.flat_layers));
+        let eff = flat_buf.as_deref().unwrap_or(instances);
+        self.ground = draw::ground::ground_of(eff.first(), viewport, self.srgb_blend);
         {
             let _occlude = StageGuard::enter(FrameStage::Occlude);
             let was_batched = self.uploads.batched;
             if !was_batched {
                 if let Some((fc, prev_len)) = write_out.batch_resume {
-                    self.batch_from(fc, prev_len, instances);
+                    self.batch_from(fc, prev_len, eff);
                 } else {
-                    self.batch(instances);
+                    self.batch(eff);
                 }
             } else {
                 // Same batches: only the effects' copies of their instances can be out of date.
                 for (at, effect) in &mut self.effects {
-                    *effect = instances[*at as usize];
+                    *effect = eff[*at as usize];
                 }
             }
-            if self.uploads.shadow_instances().is_some() {
-                if self.uploads.run_bounds_valid || !self.uploads.run_bounds.is_empty() {
-                    self.uploads.invalidate_run_bounds();
-                }
-            } else if !was_batched
-                || write_out.uploaded_any
-                || !self.uploads.run_bounds_valid_for(instances.len())
-            {
-                draw::runs::build_run_bounds(&self.kinds, instances, &mut self.uploads.run_bounds);
-                self.uploads.run_bounds_len = instances.len();
-                self.uploads.run_bounds_valid = true;
-            }
+            let rb_cap_before = self.uploads.run_bounds.capacity();
+            sync_run_bounds(
+                &mut self.uploads,
+                &self.kinds,
+                eff,
+                was_batched,
+                write_out.uploaded_any,
+                write_out.first_changed,
+            );
             let occ_before = self.uploads.occlusion.heap_bytes();
             #[cfg(feature = "media")]
             self.uploads
                 .occlusion
-                .ensure(instances, self.surfaces.as_deref());
+                .ensure(eff, self.surfaces.as_deref());
             #[cfg(not(feature = "media"))]
-            self.uploads.occlusion.ensure(instances);
-            if self.uploads.occlusion.heap_bytes() != occ_before {
+            self.uploads.occlusion.ensure(eff);
+            if let Some(buf) = flat_buf {
+                self.uploads.flat_layers = buf;
+            }
+            if self.uploads.occlusion.heap_bytes() != occ_before
+                || self.uploads.run_bounds.capacity() != rb_cap_before
+            {
                 self.uploads.sync_gauge();
             }
         }
         {
             let _layers = StageGuard::enter(FrameStage::Layers);
+            if register_hooks {
+                self.register_direct_prepare_hooks_from_frame(write_out.frame_flags);
+            }
             self.prepare_frame_layers(
                 device,
                 queue,

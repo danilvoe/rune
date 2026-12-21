@@ -32,6 +32,7 @@ fn derived_cold_warm_key_and_selective_invalidation_outside_view() {
 
 #[test]
 fn derived_nested_cold_and_warm_reads_reach_region_with() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     let inner = Selector::new();
     let outer = Selector::new();
     let mut input = Tracked::new(3);
@@ -168,6 +169,7 @@ fn derived_replacement_drops_old_value_after_releasing_borrow() {
 }
 #[test]
 fn derived_get_eq_inside_region_reuses_rc_and_never_pins_stale() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     let parity = Selector::new();
     let mut input = Tracked::new(2u32);
     let mut cache = MemoCache::default();
@@ -293,4 +295,41 @@ fn a11y_active_read_replays_on_reuse_and_invalidates_on_flip() {
     // Flipping `true -> false` invalidates and rebuilds again.
     let (_cache, rep4) = run(cache, false);
     assert_eq!((builds.get(), rep4.a11y_active), (3, false));
+}
+
+#[test]
+fn system_screen_reader_read_replays_on_reuse_and_invalidates_only_reader() {
+    let flag = Rc::new(Cell::new(false));
+    let reader_builds = Cell::new(0usize);
+    let sibling_builds = Cell::new(0usize);
+    let run = |cache: MemoCache| {
+        let guard = scope(cache);
+        let _ = memo("sr-outer", 0u32, || {
+            memo("sr-inner", 0u32, || {
+                reader_builds.set(reader_builds.get() + 1);
+                read_system_screen_reader(&flag, flag.get());
+                el()
+            })
+        });
+        let _ = memo("sr-unrelated", 0u32, || {
+            sibling_builds.set(sibling_builds.get() + 1);
+            el()
+        });
+        guard.finish()
+    };
+    let (cache, rep0) = run(MemoCache::default());
+    assert_eq!((reader_builds.get(), sibling_builds.get(), rep0.system_screen_reader), (1, 1, false));
+    // Reused nested memo replays `system_screen_reader` to the enclosing build.
+    let (cache, rep1) = run(cache);
+    assert_eq!((reader_builds.get(), sibling_builds.get(), rep1.system_screen_reader), (1, 1, true));
+    // Flipping `false -> true` rebuilds only the reading memo; unrelated sibling stays cached.
+    flag.set(true);
+    let (cache, rep2) = run(cache);
+    assert_eq!((reader_builds.get(), sibling_builds.get(), rep2.system_screen_reader), (2, 1, false));
+    let (cache, rep3) = run(cache);
+    assert_eq!((reader_builds.get(), sibling_builds.get(), rep3.system_screen_reader), (2, 1, true));
+    // Flipping `true -> false` rebuilds only the reading memo again.
+    flag.set(false);
+    let (_cache, rep4) = run(cache);
+    assert_eq!((reader_builds.get(), sibling_builds.get(), rep4.system_screen_reader), (3, 1, false));
 }

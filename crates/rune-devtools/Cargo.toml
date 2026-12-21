@@ -32,7 +32,6 @@ devtools = [
     "rune-host/devtools",
 ]
 frame-profile = [
-    "tooling",
     "rune-el/frame-profile",
     "rune-runtime/frame-profile",
     "rune-runtime-paint/frame-profile",
@@ -63,11 +62,15 @@ json = [
     "rune-runtime-paint/json",
     "rune-host/json",
 ]
-media = [
-    "dep:rune-media-av",
+native-surface = [
     "rune-el/media",
     "rune-runtime/media",
     "rune-runtime-paint/media",
+    "rune-host/native-surface",
+]
+media = [
+    "native-surface",
+    "dep:rune-media-av",
     "rune-host/media",
 ]
 png = [
@@ -134,11 +137,13 @@ rune-window = { workspace = true, features = ["windows"] }
 
 [dev-dependencies]
 rune-el = { workspace = true, features = ["test-helpers"] }
-rune-host = { workspace = true, features = ["test-hooks"] }
 rune-json = { workspace = true }
 rune-runtime = { workspace = true, features = ["test-helpers"] }
 rune-runtime-a11y = { workspace = true, features = ["test-helpers"] }
 rune-runtime-paint = { workspace = true, features = ["test-helpers"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rune-host = { workspace = true, features = ["test-hooks"] }
 
 [lints]
 workspace = true

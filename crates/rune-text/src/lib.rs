@@ -197,6 +197,8 @@ pub struct TextSystem {
     /// Reused across lines and frames when mapping glyphs back to cluster start bytes.
     cluster_scratch: Vec<u32>,
     coords_scratch: Vec<i16>,
+    /// Reusable SLRU candidate buffers for layout/elision/run eviction passes.
+    slru_scratch: layout::cache::SlruScratch,
     /// The mode glyphs draw in: `requested`'s, or its grayscale twin while subpixel
     /// text can't draw (`FontSmoothing::drawn`).
     #[doc(hidden)]
@@ -207,6 +209,8 @@ pub struct TextSystem {
     pub(crate) instance_id: u64,
     /// Optional pluggable host text measurer (`None` on the default Parley path).
     measurer: Option<Rc<dyn TextMeasurer>>,
+    /// Memoized 64-bit fingerprint of per-instance shaping config (`measure::cache::measure_config_hash`).
+    pub(crate) measure_config: std::cell::Cell<Option<measure::cache::CachedMeasureConfig>>,
 }
 
 #[cfg(feature = "text-full")]

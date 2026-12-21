@@ -318,12 +318,15 @@ pub(crate) fn schedule_tail_publish_or_defer(state: Weak<State>) {
             finalize_ready_without_tail(st);
             return;
         }
-        if st.has_any_live_uploader() {
-            if !crate::decode::publish_tail_later(state) {
+        let has_uploader = st.has_any_live_uploader();
+        drop(st);
+        if has_uploader {
+            if !crate::decode::publish_tail_later(state.clone())
+                && let Some(st) = state.upgrade()
+            {
                 finalize_ready_without_tail(st);
             }
         } else {
-            drop(st);
             defer_pre_device_tail(state);
         }
     }
@@ -362,10 +365,14 @@ fn flush_pending_pre_device_tails_cold() {
                 continue;
             }
             if !state.has_any_live_uploader() {
+                drop(state);
                 requeue.push(weak);
                 continue;
             }
-            if !crate::decode::publish_tail_later(weak) {
+            drop(state);
+            if !crate::decode::publish_tail_later(weak.clone())
+                && let Some(state) = weak.upgrade()
+            {
                 finalize_ready_without_tail(state);
             }
         }
@@ -423,6 +430,10 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
     let snapshot = match state.decoded.get() {
         Some(Ok(DecodedSlot::Retained(d))) if d.motion.is_none() && d.is_non_empty() => {
             Some((Arc::clone(d), None))
+        }
+        Some(Ok(DecodedSlot::Swappable(s))) => {
+            let d = s.current();
+            (d.motion.is_none() && d.is_non_empty()).then_some((d, None))
         }
         Some(Ok(DecodedSlot::GpuOnly(h))) => h
             .snapshot()
@@ -644,6 +655,13 @@ fn dispatch_gpu_upload_inner(
             }
             (Arc::clone(decoded), None)
         }
+        DecodedSlot::Swappable(swappable) => {
+            let decoded = swappable.current();
+            if decoded.motion.is_some() || !decoded.is_non_empty() {
+                return any_active;
+            }
+            (decoded, None)
+        }
         DecodedSlot::GpuOnly(handle) => match handle.snapshot() {
             Some(decoded) if decoded.motion.is_none() && decoded.is_non_empty() => {
                 (decoded, Some(Arc::clone(handle)))
@@ -715,6 +733,13 @@ pub(crate) fn dispatch_gpu_tail_level_for_pixels(
                 return false;
             }
             (Arc::clone(decoded), None)
+        }
+        DecodedSlot::Swappable(swappable) => {
+            let decoded = swappable.current();
+            if decoded.motion.is_some() || !decoded.is_non_empty() {
+                return false;
+            }
+            (decoded, None)
         }
         DecodedSlot::GpuOnly(handle) => match handle.snapshot() {
             Some(decoded) if decoded.motion.is_none() && decoded.is_non_empty() => {

@@ -95,22 +95,6 @@ fn project(r: [f32; 4], dir: FocusDir) -> ([f32; 2], [f32; 2]) {
     (score.is_finite() && main_center_dist.is_finite()).then_some((score, main_center_dist))
 }
 
-/// Whether `j` lies strictly inside `ancestor`'s subtree in `nodes`.
-#[inline]
-fn is_descendant(nodes: &[Node], j: usize, ancestor: usize) -> bool {
-    let mut p = nodes[j].parent();
-    while let Some(cur) = p {
-        if cur == ancestor {
-            return true;
-        }
-        if cur < ancestor {
-            return false;
-        }
-        p = nodes[cur].parent();
-    }
-    false
-}
-
 impl RuntimeCore {
     /// Node `i`'s bounding box `[x0, y0, x1, y1]` in window points for directional navigation:
     /// drawn bounds (reflecting active scroll offsets and transforms) when available, falling
@@ -143,13 +127,16 @@ impl RuntimeCore {
     /// Best reachable focusable descendant of `scope` in `dir` from `origin`.
     fn directional_candidate(&self, scope: usize, origin: usize, dir: FocusDir) -> Option<usize> {
         let origin_box = self.directional_box(origin)?;
-        let nodes = &self.tree.nodes;
+        let scope_present = self.tree.is_present(scope);
         let mut best: Option<(usize, (f32, f32))> = None;
-        for j in (scope + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(scope)) {
-            if j == origin || !self.can_focus(j) {
+        let mut cur = self.tree.walk_preorder_skip(scope);
+        cur.next();
+        while let Some(j) = cur.next() {
+            if j == origin || (scope_present && self.tree.is_exiting(j)) {
+                cur.skip_subtree(j);
                 continue;
             }
-            if is_descendant(nodes, origin, j) || is_descendant(nodes, j, origin) {
+            if !self.can_focus(j) || self.tree.contains_descendant(j, origin) {
                 continue;
             }
             let Some(cand_box) = self.directional_box(j) else { continue };
@@ -167,17 +154,66 @@ impl RuntimeCore {
         best.map(|(j, _)| j)
     }
 
+    /// Opposite-edge wrap candidate inside `scope` when `directional_candidate` finds none and
+    /// `scope` opted into `El::directional_focus_wrap(true)`.
+    fn directional_wrap_candidate(&self, scope: usize, origin: usize, dir: FocusDir) -> Option<usize> {
+        let origin_box = self.directional_box(origin)?;
+        let (_, [oc0, oc1]) = project(origin_box, dir);
+        let oc_mid = 0.5 * (oc0 + oc1);
+        let scope_present = self.tree.is_present(scope);
+        let mut best: Option<(usize, (f32, f32, f32))> = None;
+        let mut cur = self.tree.walk_preorder_skip(scope);
+        cur.next();
+        while let Some(j) = cur.next() {
+            if j == origin || (scope_present && self.tree.is_exiting(j)) {
+                cur.skip_subtree(j);
+                continue;
+            }
+            if !self.can_focus(j) || self.tree.contains_descendant(j, origin) {
+                continue;
+            }
+            let Some(cand_box) = self.directional_box(j) else { continue };
+            let ([cm0, cm1], [cc0, cc1]) = project(cand_box, dir);
+            if !(cm1 > cm0 && cc1 > cc0) {
+                continue;
+            }
+            let cross_gap = if cc1 < oc0 { oc0 - cc1 } else if cc0 > oc1 { cc0 - oc1 } else { 0.0 };
+            let cross_center = (0.5 * (cc0 + cc1) - oc_mid).abs();
+            let key = (cross_gap, cm0, cross_center);
+            let better = match best {
+                None => true,
+                Some((_, b)) => {
+                    key.0.total_cmp(&b.0).then_with(|| key.1.total_cmp(&b.1)).then_with(|| key.2.total_cmp(&b.2))
+                        == std::cmp::Ordering::Less
+                }
+            };
+            if better {
+                best = Some((j, key));
+            }
+        }
+        best.map(|(j, _)| j)
+    }
+
     /// First (for Down/Right) or last (for Up/Left) reachable focusable descendant of a focused
     /// `directional_focus` container itself.
     fn directional_enter(&self, container: usize, dir: FocusDir) -> Option<usize> {
-        let nodes = &self.tree.nodes;
-        let iter = (container + 1..nodes.len())
-            .take_while(|&j| nodes[j].parent() >= Some(container))
-            .filter(|&j| self.can_focus(j) && self.directional_box(j).is_some());
+        let c_present = self.tree.is_present(container);
+        let ok = |j: usize| {
+            j != container
+                && !(c_present && self.tree.is_exiting(j))
+                && self.can_focus(j)
+                && self.directional_box(j).is_some()
+        };
         if dir.is_forward() {
-            iter.into_iter().next()
+            self.tree.walk_preorder(container).skip(1).find(|&j| ok(j))
         } else {
-            iter.into_iter().last()
+            crate::runtime::input::for_each_rev_preorder(&self.tree, container, |j| {
+                if ok(j) {
+                    std::ops::ControlFlow::Break(j)
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            })
         }
     }
 
@@ -194,7 +230,7 @@ impl RuntimeCore {
     ) -> bool {
         let Some(dir) = FocusDir::from_key(&ev.key) else { return false };
         let mut target = None;
-        let mut anc = self.tree.nodes[focused].parent();
+        let mut anc = self.tree.node(focused).parent();
         while let Some(scope) = anc {
             if !self.allowed(scope)
                 || self.subtree_exiting(scope)
@@ -202,8 +238,14 @@ impl RuntimeCore {
             {
                 break;
             }
-            if self.tree.nodes[scope].focus.directional
-                && let Some(found) = self.directional_candidate(scope, focused, dir)
+            if self.tree.node(scope).focus.directional
+                && let Some(found) = self.directional_candidate(scope, focused, dir).or_else(|| {
+                    self.tree.node(scope)
+                        .focus_extra()
+                        .is_some_and(|f| f.directional_wrap)
+                        .then(|| self.directional_wrap_candidate(scope, focused, dir))
+                        .flatten()
+                })
             {
                 target = Some(found);
                 break;
@@ -211,9 +253,9 @@ impl RuntimeCore {
             if self.is_active_modal(scope) {
                 break;
             }
-            anc = self.tree.nodes[scope].parent();
+            anc = self.tree.node(scope).parent();
         }
-        if target.is_none() && self.tree.nodes[focused].focus.directional {
+        if target.is_none() && self.tree.node(focused).focus.directional {
             target = self.directional_enter(focused, dir);
         }
         let Some(target) = target else { return false };
@@ -260,7 +302,7 @@ impl RuntimeCore {
         let mut first: Option<usize> = None;
         let mut last: Option<usize> = None;
         let mut autofocus: Option<usize> = None;
-        for j in 0..nodes.len() {
+        for j in self.tree.walk_present() {
             if !self.can_focus(j)
                 || trap_modal.is_some_and(|m| !self.modal_own_member(m, j))
                 || layer_scope.is_some_and(|l| !self.node_inside_layer(j, l))

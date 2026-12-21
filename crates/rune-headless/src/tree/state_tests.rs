@@ -549,3 +549,229 @@ fn handle_key_with_default_labels_matches_live_node_ids() {
         TreeKey::Ignored
     );
 }
+
+#[test]
+fn disabled_nodes_are_skipped_by_click_selection_navigation_and_typeahead() {
+    let mut st = TreeState::new();
+    st.set_multi(true);
+    assert!(st.insert(None, "alpha".into(), false));
+    assert!(st.insert(None, "beta".into(), true));
+    assert!(st.insert(Some("beta"), "beta_child".into(), false));
+    assert!(st.insert(None, "gamma".into(), false));
+
+    // Disabling a selected node clears its selection and reflects on TreeRow.
+    st.select("beta");
+    assert!(st.is_selected("beta"));
+    assert!(st.set_disabled("beta", true));
+    assert!(!st.set_disabled("beta", true));
+    assert!(!st.set_disabled("missing", true));
+    assert!(st.is_disabled("beta"));
+    assert!(!st.is_selected("beta"));
+    assert!(st.row(1).expect("beta row").1.is_disabled());
+
+    // Click and range selection skip disabled nodes.
+    assert!(!st.click("beta", Mods::default()));
+    assert!(!st.is_selected("beta"));
+    assert!(st.click("alpha", Mods::default()));
+    st.select_range("gamma");
+    assert!(st.is_selected("alpha"));
+    assert!(!st.is_selected("beta"));
+    assert!(st.is_selected("gamma"));
+
+    // Down and Up hop over disabled rows; SelectAll skips disabled rows; typeahead skips.
+    let mut tx = Tx::default();
+    let key = |k: Key| KeyEvent { key: k, mods: Mods::NONE };
+    assert!(st.click("alpha", Mods::NONE));
+    assert_eq!(st.handle_key_with_default_labels(&key(Key::Down), &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("gamma"));
+    assert_eq!(st.handle_key_with_default_labels(&key(Key::Up), &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("alpha"));
+
+    st.type_ahead_mut().reset();
+    assert_eq!(st.type_select("b", &|i| st.id_of(i)), None);
+
+    let cmd = Mods { cmd: true, ..Mods::NONE };
+    st.clear_selection();
+    assert_eq!(
+        st.handle_key_with_default_labels(&KeyEvent { key: Key::Command('a'), mods: cmd }, &mut tx),
+        TreeKey::Handled
+    );
+    assert!(st.is_selected("alpha") && !st.is_selected("beta") && st.is_selected("gamma"));
+
+    // TreeItemAria preserves its 5 fields; TreeItemAriaExt adds checked, controls, disabled.
+    let base = TreeItemAria { label: Some("Beta"), level: 1, expanded: Some(false), selected: false, pos_in_set: Some((2, 3)) };
+    let ext = base.checked(Some(true)).controls("beta-group").disabled(true);
+    assert_eq!(ext.base, base);
+    let _el = ext.apply(row());
+    let _from_row = TreeItemAriaExt::from_row(&st.row(1).unwrap().1).apply(row());
+}
+
+#[test]
+fn right_and_left_arrow_navigation_stays_within_branch_when_children_or_parent_disabled() {
+    let mut st = TreeState::new();
+    assert!(st.insert(None, "before".into(), false));
+    assert!(st.insert(None, "parent".into(), true));
+    assert!(st.insert(Some("parent"), "only_child".into(), false));
+    assert!(st.insert(None, "after".into(), false));
+    assert!(st.set_disabled("only_child", true));
+
+    let mut tx = Tx::default();
+    let key = |k: Key| KeyEvent { key: k, mods: Mods::NONE };
+    assert!(st.click("parent", Mods::NONE));
+    // Right expands "parent"; pressing Right again must stay on "parent" instead of jumping to "after".
+    assert_eq!(st.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert!(st.is_expanded("parent"));
+    assert_eq!(st.cursor(), Some("parent"));
+    assert_eq!(st.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("parent"));
+
+    // Adding an enabled second child lets Right skip the disabled first child inside the branch.
+    assert!(st.insert(Some("parent"), "enabled_child".into(), false));
+    assert_eq!(st.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("enabled_child"));
+
+    // Disabling "parent" makes Left stay on "enabled_child" instead of jumping to sibling "before".
+    assert!(st.set_disabled("parent", true));
+    assert_eq!(st.handle_key_with_default_labels(&key(Key::Left), &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("enabled_child"));
+
+    // When an enabled grandparent exists, Left skips the disabled parent directly to the grandparent.
+    let mut nested = TreeState::new();
+    assert!(nested.insert(None, "prev_root".into(), false));
+    assert!(nested.insert(None, "gp".into(), true));
+    assert!(nested.insert(Some("gp"), "mid".into(), true));
+    assert!(nested.insert(Some("mid"), "leaf".into(), false));
+    assert!(nested.click("gp", Mods::NONE));
+    assert_eq!(nested.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert_eq!(nested.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert_eq!(nested.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert_eq!(nested.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert_eq!(nested.cursor(), Some("leaf"));
+    assert!(nested.set_disabled("mid", true));
+    assert_eq!(nested.handle_key_with_default_labels(&key(Key::Left), &mut tx), TreeKey::Handled);
+    assert_eq!(nested.cursor(), Some("gp"));
+}
+
+#[test]
+fn expand_to_and_reveal_preserve_visible_version_when_unchanged() {
+    let mut st = TreeState::new();
+    for (parent, id, branch) in [
+        (None, "a", true),
+        (Some("a"), "b", true),
+        (Some("b"), "c", false),
+        (Some("b"), "d", false),
+        (None, "e", false),
+    ] {
+        assert!(st.insert(parent, id.to_owned(), branch));
+    }
+
+    let v0 = st.visible_version();
+    st.expand_to("c");
+    assert!(st.is_expanded("a") && st.is_expanded("b"));
+    assert_eq!(st.visible_row("c"), Some(2));
+    let v1 = st.visible_version();
+    assert_ne!(v1, v0);
+
+    // Sibling under already-open ancestors, root leaf, and missing key keep the cached version.
+    st.expand_to("d");
+    assert_eq!(st.visible_version(), v1);
+    assert_eq!(st.visible_row("d"), Some(3));
+    st.expand_to("e");
+    st.expand_to("missing");
+    assert_eq!(st.visible_version(), v1);
+
+    // `reveal` keeps the version when already visible, and rebuilds after collapsing an ancestor.
+    let mut tx = Tx::default();
+    assert!(st.reveal("d", &mut tx));
+    assert_eq!(st.cursor(), Some("d"));
+    assert_eq!(st.visible_version(), v1);
+    assert!(!st.reveal("missing", &mut tx));
+    assert_eq!(st.visible_version(), v1);
+
+    // Collapse grandparent while keeping inner parent open so `expand_to` must not stop early.
+    st.set_expanded("a", false);
+    assert_eq!(st.visible_row("c"), None);
+    let v2 = st.visible_version();
+    assert_ne!(v2, v1);
+    assert!(st.reveal("c", &mut tx));
+    assert!(st.is_expanded("a") && st.is_expanded("b"));
+    assert_eq!(st.visible_row("c"), Some(2));
+    let v3 = st.visible_version();
+    assert_ne!(v3, v2);
+
+    // No-op `set_expanded` and `expand_all` keep `visible_version`; re-closing still hoists.
+    st.set_expanded("a", true);
+    st.expand_all();
+    assert_eq!(st.visible_version(), v3);
+    st.set_expanded("b", false);
+    let v4 = st.visible_version();
+    assert_ne!(v4, v3);
+    st.select("c");
+    st.set_expanded("b", false);
+    assert_eq!(st.cursor(), Some("b"));
+    assert_eq!(st.visible_version(), v4);
+
+    // A no-op `expand_to` does not clear or mask a pending rebuild left by an earlier mutation.
+    st.expand_to("c");
+    let v5 = st.visible_version();
+    assert!(st.insert(Some("b"), "f".into(), false));
+    assert!(st.visible.borrow().is_none());
+    st.expand_to("f");
+    assert!(st.visible.borrow().is_none());
+    assert_ne!(st.visible_version(), v5);
+    assert_eq!(st.visible_row("f"), Some(4));
+}
+
+#[test]
+fn filtered_expand_to_skips_rebuild_when_visible_and_persists_open_state() {
+    let mut st = TreeState::new();
+    for (parent, id, branch) in [
+        (None, "a", true),
+        (Some("a"), "b", true),
+        (Some("b"), "c", false),
+        (Some("b"), "d", false),
+        (None, "e", false),
+    ] {
+        assert!(st.insert(parent, id.to_owned(), branch));
+    }
+
+    // Filter to `c` and `e` while underlying `a`/`b` start closed.
+    let ids = ["a", "b", "c", "d", "e"];
+    st.filter(&|i| matches!(ids[i], "c" | "e"));
+    assert_eq!(st.visible_row("c"), Some(2));
+    assert_eq!(st.visible_row("d"), None);
+    assert!(!st.nodes[0].open && !st.nodes[1].open);
+    let v0 = st.visible_version();
+
+    // Already-visible filtered leaf and root keep the version while persisting `node.open`.
+    st.expand_to("c");
+    st.expand_to("e");
+    assert_eq!(st.visible_version(), v0);
+    assert!(st.nodes[0].open && st.nodes[1].open);
+
+    // Expanding to a filtered-out leaf exposes it and bumps the version once.
+    st.expand_to("d");
+    assert_eq!(st.visible_row("d"), Some(3));
+    let v1 = st.visible_version();
+    assert_ne!(v1, v0);
+    st.expand_to("d");
+    assert_eq!(st.visible_version(), v1);
+
+    // Re-opening a branch collapsed inside the filter bumps the version once.
+    st.set_expanded("a", false);
+    assert_eq!(st.visible_row("d"), None);
+    let v2 = st.visible_version();
+    assert_ne!(v2, v1);
+    st.expand_to("d");
+    assert_eq!(st.visible_row("d"), Some(3));
+    let v3 = st.visible_version();
+    assert_ne!(v3, v2);
+    st.expand_to("d");
+    assert_eq!(st.visible_version(), v3);
+
+    // Clearing the filter keeps the persisted ancestor expansion for `c` and `d`.
+    st.clear_filter();
+    assert!(st.is_expanded("a") && st.is_expanded("b"));
+    assert_eq!(st.visible_row("c"), Some(2));
+    assert_eq!(st.visible_row("d"), Some(3));
+}

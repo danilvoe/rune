@@ -35,6 +35,7 @@ pub(crate) struct Overlay<T: 'static> {
     pub(in crate::overlay) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     pub(in crate::overlay) on_displays: Option<fn(&mut T, &crate::DisplayEvent, &[crate::Display], &mut Tx)>,
     pub(in crate::overlay) on_active_space: Option<fn(&mut T, &mut Tx)>,
+    pub(in crate::overlay) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<T>>,
     pub(in crate::overlay) shared: Arc<Shared<T>>,
     pub(in crate::overlay) after_hidden_slot: AfterHiddenSlot<T>,
     pub(in crate::overlay) after_presented_slot: AfterPresentedSlot<T>,
@@ -62,6 +63,7 @@ struct BorrowOverlayApp<'a, T: 'static> {
     on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     on_displays: Option<fn(&mut T, &crate::DisplayEvent, &[crate::Display], &mut Tx)>,
     on_active_space: Option<fn(&mut T, &mut Tx)>,
+    on_frame_drawn: &'a mut Option<crate::frame::encoded::OnFrameDrawn<T>>,
     shared: &'a Arc<Shared<T>>,
     after_hidden_slot: &'a mut AfterHiddenSlot<T>,
     after_presented_slot: &'a mut AfterPresentedSlot<T>,
@@ -84,6 +86,7 @@ macro_rules! with_app {
             on_outside_press: $self.on_outside_press,
             on_displays: $self.on_displays,
             on_active_space: $self.on_active_space,
+            on_frame_drawn: &mut $self.on_frame_drawn,
             shared: &$self.shared,
             after_hidden_slot: &mut $self.after_hidden_slot,
             after_presented_slot: &mut $self.after_presented_slot,
@@ -133,6 +136,7 @@ impl<T: 'static> Overlay<T> {
             on_outside_press,
             on_displays,
             on_active_space,
+            on_frame_drawn,
             shared,
             after_hidden_slot,
             after_presented_slot,
@@ -149,6 +153,7 @@ impl<T: 'static> Overlay<T> {
                 on_outside_press,
                 on_displays,
                 on_active_space,
+                on_frame_drawn,
                 shared,
                 after_hidden_slot,
                 after_presented_slot,
@@ -336,9 +341,17 @@ impl<T: 'static> Overlay<T> {
         &mut self,
         commit_layer: impl FnOnce(&mut OverlayCore),
     ) -> bool {
+        self.unchanged_frame_with_commit_flag(true, commit_layer)
+    }
+
+    pub(in crate::overlay) fn unchanged_frame_with_commit_flag(
+        &mut self,
+        force_regions_changed: bool,
+        commit_layer: impl FnOnce(&mut OverlayCore),
+    ) -> bool {
         with_app!(self, |core, app| core.unchanged_frame_with_commit(
             &mut app,
-            true,
+            force_regions_changed,
             commit_layer
         ))
     }

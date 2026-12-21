@@ -10,7 +10,11 @@
 //! `ActivePass::split` whenever their clipped rects are pairwise disjoint and intervening draws
 //! do not write into any batch member's rect.
 
+#[cfg(feature = "media")]
+use rune_alloc::SmallVec;
+
 use crate::{Instance, Kind};
+use rune_paint::backdrop_math::plan_effect_backdrop_batches_into;
 pub use rune_paint::backdrop_math::{
     EffectBackdropDraw, EffectBackdropInput, EffectBackdropState, MAX_EFFECT_BACKDROP_BATCH,
     PlannedEffectBackdrop, plan_effect_backdrop_batches, slot_scissor, slot_unclipped_rect_px,
@@ -63,7 +67,15 @@ impl EffectBackdropFxExt for crate::Renderer {
         {
             return;
         }
-        let mut inputs: Vec<EffectBackdropInput> = Vec::new();
+        const INLINE_EFFECT_INPUTS: usize = 8;
+        let mut inline_inputs = [EffectBackdropInput {
+            at: 0,
+            target: None,
+            region_px: [0.0; 4],
+            coalesce: false,
+        }; INLINE_EFFECT_INPUTS];
+        let mut inline_len = 0usize;
+        let mut spilled_inputs: Vec<EffectBackdropInput> = Vec::new();
         for &(at, ref inst) in &self.effects {
             if inst.kind() != Some(Kind::Effect) || inst.params[0] == 0.0 {
                 continue;
@@ -91,36 +103,57 @@ impl EffectBackdropFxExt for crate::Renderer {
             let Some((_, Some(region_px))) = slot_scissor(inst, Some(draw), origin, size, outer, None) else {
                 continue;
             };
-            inputs.push(EffectBackdropInput { at, target, region_px, coalesce: true });
+            let item = EffectBackdropInput {
+                at,
+                target,
+                region_px,
+                coalesce: true,
+            };
+            if !spilled_inputs.is_empty() {
+                spilled_inputs.push(item);
+            } else if inline_len < INLINE_EFFECT_INPUTS {
+                inline_inputs[inline_len] = item;
+                inline_len += 1;
+            } else {
+                spilled_inputs.reserve(INLINE_EFFECT_INPUTS * 2);
+                spilled_inputs.extend_from_slice(&inline_inputs);
+                spilled_inputs.push(item);
+            }
         }
+        let inputs: &[EffectBackdropInput] = if spilled_inputs.is_empty() {
+            &inline_inputs[..inline_len]
+        } else {
+            &spilled_inputs
+        };
         if inputs.len() < 2 {
             return;
         }
         #[cfg(feature = "media")]
-        let surface_positions: Vec<u32> = self
+        let surface_positions: SmallVec<u32, 8> = self
             .surfaces
             .as_ref()
             .map(|s| (0..s.len()).map(|i| s.before_instance(i)).collect())
             .unwrap_or_default();
         #[cfg(not(feature = "media"))]
         let surface_positions: [u32; 0] = [];
-        let layers = &self.layers;
-        let groups = plan_effect_backdrop_batches(&inputs, instances, &surface_positions, |begin| {
-            layers.layer_step_at(begin)
-        });
+        let fx = self.layers.fx.as_deref();
+        let planned = &mut self.layers.effect_backdrops.planned;
         let mut batch_id = 0u32;
-        for group in groups {
-            if group.len() < 2 {
-                continue;
-            }
-            for &idx in &group {
-                self.layers
-                    .effect_backdrops
-                    .planned
-                    .push(PlannedEffectBackdrop { at: inputs[idx].at, batch: batch_id });
-            }
-            batch_id = batch_id.saturating_add(1);
-        }
+        plan_effect_backdrop_batches_into(
+            inputs,
+            instances,
+            &surface_positions,
+            &|begin| fx.and_then(|b| b.layer_step_at(begin)),
+            &mut |group| {
+                if group.len() < 2 {
+                    return;
+                }
+                for &idx in group {
+                    planned.push(PlannedEffectBackdrop { at: inputs[idx].at, batch: batch_id });
+                }
+                batch_id = batch_id.saturating_add(1);
+            },
+        );
         if !self.layers.effect_backdrops.planned.is_sorted_by_key(|p| p.at) {
             rune_core::sort::small_sort_unstable_by(
                 &mut self.layers.effect_backdrops.planned,

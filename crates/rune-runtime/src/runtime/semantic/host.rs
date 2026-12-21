@@ -38,6 +38,7 @@ impl<'a> SemanticHost<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn materialize_eager_scroll_culls(&mut self) {
         self.core.materialize_all_eager_scroll_culls();
+        self.core.ensure_all_released_text_layouts();
     }
 
     #[inline(always)]
@@ -47,7 +48,7 @@ impl<'a> SemanticHost<'a> {
 
     /// Split-borrows immutable node/paint/reuse slices alongside `&mut dyn A11yTreeSlot` for stamp
     /// computation without `mem::take` or allocation.
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)] pub fn with_stamp_slot_slices<R>(
         &mut self,
         f: impl FnOnce(
@@ -93,6 +94,11 @@ impl<'a> SemanticHost<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn clear_a11y_commit_why(&mut self) {
         self.core.commit.clear_a11y_commit_why();
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn clear_dirty_range_nodes(&mut self) {
+        self.core.frame.live.clear_dirty_ranges();
     }
 
     #[inline(always)]

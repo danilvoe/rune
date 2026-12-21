@@ -505,14 +505,21 @@ impl FixedWrapCache {
                 }
             }
             if !replaced {
-                if !self.materialize_shifts() {
-                    return;
-                }
                 let shift_bytes = self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>());
                 let run_bytes = self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>());
                 let row_budget = budget.saturating_sub(shift_bytes).saturating_sub(run_bytes);
+                let skip = self.row_start_at(0).is_some_and(|first| {
+                    self.rows.misaligned_prefix_cannot_fit(first, &staged_rows, row_budget, max_bytes)
+                });
                 note_merge_peak(self.heap_bytes().saturating_add(staged_rows.allocated_bytes()));
-                self.rows.merge_sorted(staged_rows, row_budget, max_bytes);
+                if skip {
+                    drop(staged_rows);
+                } else {
+                    if !self.materialize_shifts() {
+                        return;
+                    }
+                    self.rows.merge_sorted(staged_rows, row_budget, max_bytes);
+                }
             }
         }
         self.prune_trailing_runs();
@@ -780,6 +787,7 @@ pub(in crate::paragraphs) fn finish_spliced_wrap_cache_with_len(
 ) -> Option<Rc<RefCell<FixedWrapCache>>> {
     if !allow_fw_plain || stamped_epoch != epoch_start { return None; }
     let fw = FixedWrapCfg::from_ascii(ascii, spec.style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)?;
+    if !spec.hanging_indent.is_none() { return None; }
     let old_stamp = WrapCacheStamp::from_ascii_cfg(old_len, style_key, epoch_start, family_features_hash, ascii, fw);
     let new_stamp = WrapCacheStamp::from_ascii_cfg(new_len, style_key, stamped_epoch, family_features_hash, ascii, fw);
     let probe = (spec.paragraphs_flow() != Some(Flow::Rtl))

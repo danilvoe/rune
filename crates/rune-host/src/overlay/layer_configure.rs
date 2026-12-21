@@ -212,7 +212,7 @@ impl OverlayCore {
 
     /// Creates and commits a Wayland layer surface without blocking for its initial `configure`.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    #[doc(hidden)] pub fn start_layer(&mut self, event_loop: &ActiveEventLoop, showing: bool, secure_focus: bool) -> StartLayer {
+    #[doc(hidden)] pub fn start_layer(&mut self, event_loop: &ActiveEventLoop, showing: bool, rt: &RuntimeCore) -> StartLayer {
         use winit::platform::wayland::MonitorHandleExtWayland;
         use winit::raw_window_handle::HasDisplayHandle;
 
@@ -225,7 +225,7 @@ impl OverlayCore {
         let output_ids: Vec<u32> = monitors.iter().map(|m| m.native_id()).collect();
         let primary_id = event_loop
             .primary_monitor()
-            .and_then(|p| monitors.iter().find(|m| **m == p).map(|m| m.native_id()));
+            .and_then(|p| monitors.iter().find(|m| crate::overlay::options::same_monitor(m, &p)).map(|m| m.native_id()));
         let display_key = crate::platform::wayland::pointer::display_key(display);
         let under_pointer = crate::platform::wayland::pointer::resolve_under_pointer_output(
             display_key,
@@ -234,7 +234,7 @@ impl OverlayCore {
         );
         let output = match super::lifetime::resolve_wayland_output(
             &self.options.display,
-            |id| id.monitor().filter(|m| monitors.contains(*m)).map(|m| m.native_id()),
+            |id| monitors.iter().find(|m| id.matches_monitor(m)).map(|m| m.native_id()),
             |id| output_ids.contains(&id),
             under_pointer,
         ) {
@@ -248,6 +248,9 @@ impl OverlayCore {
             display_key,
             output.or_else(|| monitor.as_ref().map(|m| m.native_id())),
         );
+        let secure_focus = rt.has_secure_focus();
+        let drop_key = Self::layer_drop_sync_key(rt);
+        let drop_interest = Self::layer_drop_interest(rt);
         let hold_keys = showing && self.key_hold.is_held();
         let mut layer = if self.wayland_surface == crate::WaylandSurface::SessionLock {
             let Some(lock_output) = output.or(primary_id).or_else(|| output_ids.first().copied()) else {
@@ -285,6 +288,7 @@ impl OverlayCore {
                 hold_keys,
                 output_area,
                 pointer_anchor,
+                drop_interest,
             ) {
                 Ok(layer) => layer,
                 Err(crate::platform::layer_shell::NewError::OutputGone) => return StartLayer::OutputGone,
@@ -306,6 +310,7 @@ impl OverlayCore {
                 self.outside_hole_frame,
             );
         }
+        layer.set_drop_interest(drop_interest);
         layer.set_secure_focus(secure_focus);
         // Clone the waker out first: an `if let` scrutinee's guard lives through its body, which
         // would hold `shared.wake` across `watch_exclusive_keys`.
@@ -340,11 +345,12 @@ impl OverlayCore {
             self.pending_layer.layer = None;
         }
         self.pending_layer.layer = Some(layer);
+        self.layer_drop_sync = Some(drop_key);
         StartLayer::Started
     }
 
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-    #[doc(hidden)] pub fn start_layer(&mut self, _event_loop: &ActiveEventLoop, _showing: bool, _secure_focus: bool) -> StartLayer {
+    #[doc(hidden)] pub fn start_layer(&mut self, _event_loop: &ActiveEventLoop, _showing: bool, _rt: &RuntimeCore) -> StartLayer {
         StartLayer::Fallback
     }
 
@@ -354,6 +360,7 @@ impl OverlayCore {
     #[doc(hidden)] pub fn poll_pending_layer(&mut self, app: &mut dyn OverlayApp) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
+            self.sync_layer_drop_interest(app.rt());
             let Some(layer) = self.pending_layer.layer_mut() else { return };
             let changes = layer.dispatch();
             if let Some(kind) = changes.closed {
@@ -410,6 +417,7 @@ impl OverlayCore {
                         self.dirty = true;
                         self.idle &= !(app.rt().animating || app.compositor_animating());
                     }
+                    self.sync_layer_drop_interest(app.rt());
                 }
                 None => {
                     let has_failure = crate::sync::lock_unpoisoned(&self.shared.failure).is_some();
@@ -424,5 +432,57 @@ impl OverlayCore {
         }
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         let _ = app;
+    }
+
+    /// Applies a live `zwlr_layer_surface_v1.configure` size while preserving newer unflushed
+    /// client-requested staged axes (unless answering a pending `Fit*` `request_size_configure`),
+    /// keeping `staged.scale_and_size` consistent and skipping rescales for stale configures.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn apply_live_layer_configure(
+        &mut self,
+        configured: (u32, u32),
+        incoming_scale: Option<SurfaceScale>,
+        fallback_scale: f32,
+        runtime_viewport: (f32, f32),
+    ) {
+        let was_pending_fit = self.wayland_resize.is_pending();
+        let (staged_size, current_scale) = match self.surface.live().map(|l| &l.backing) {
+            Some(Backing::Layer(layer)) => (layer.staged.placement.map(|g| g.size), Some(layer.current_scale())),
+            _ => (None, None),
+        };
+        let effective = super::sizing::filter_stale_configure_size(configured, staged_size, was_pending_fit);
+        let layer_scale = incoming_scale.or(current_scale).unwrap_or_else(|| {
+            SurfaceScale::from_monitor(f64::from(fallback_scale), false)
+        });
+        let live_px = self.surface.live().map(|l| (l.config.width, l.config.height));
+        let max_dim = crate::window::max_surface_dim(self.gpu.as_deref());
+        let Some(resolved) = super::sizing::apply_wayland_configure_with_scale(
+            &mut self.wayland_resize,
+            effective,
+            self.at.size,
+            runtime_viewport,
+            live_px,
+            layer_scale,
+            max_dim,
+        ) else {
+            return;
+        };
+        if !was_pending_fit && staged_size.is_some() && effective == (0, 0) && !resolved.needs_rescale {
+            return;
+        }
+        let size_changed = resolved.size != self.at.size;
+        self.at.size = resolved.size;
+        let restage = resolved.needs_rescale || self.has_staged_live_layer();
+        if let Some(live) = self.surface.live_mut() {
+            if resolved.needs_rescale { live.scale = 0.0; }
+            if restage && let Backing::Layer(layer) = &mut live.backing {
+                layer.place(self.at);
+                if size_changed && let Some((_, scale)) = layer.staged.scale_and_size {
+                    layer.stage_scale_and_size(self.at.size, scale);
+                }
+            }
+        }
+        self.dirty = true;
+        self.release_frame_hold();
     }
 }

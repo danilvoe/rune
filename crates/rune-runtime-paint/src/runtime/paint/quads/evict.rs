@@ -87,8 +87,7 @@ impl TextQuads {
         while self.displaced.len() >= MAX_DISPLACED_DONORS
             || self.displaced_bytes.saturating_add(cost) > budget
         {
-            let Some((_, evicted)) = (!self.displaced.is_empty()).then(|| self.displaced.remove(0))
-            else {
+            let Some((_, evicted)) = self.displaced.pop_front() else {
                 break;
             };
             let ev_cost = evicted.heap_bytes().saturating_sub(size_of::<(Slot, Entry)>());
@@ -104,7 +103,7 @@ impl TextQuads {
             && self.displaced_bytes.saturating_add(cost) <= budget
         {
             self.displaced_bytes = self.displaced_bytes.saturating_add(cost);
-            self.displaced.push((phase, old));
+            self.displaced.push_back((phase, old));
         } else {
             Self::stash_spare(
                 &mut self.spare_pool,
@@ -117,7 +116,7 @@ impl TextQuads {
 
     #[inline]
     #[doc(hidden)] pub fn clear_displaced(&mut self) {
-        self.displaced = Vec::new();
+        self.displaced = std::collections::VecDeque::new();
         self.displaced_bytes = 0;
     }
 
@@ -242,25 +241,28 @@ impl TextQuads {
     /// secondary/superseded multi-piece entries not used recently, shrinks per-entry `Vec` slack
     /// over 25%, and LRU-evicts unseen offscreen entries (`!is_seen(id)`) down to
     /// `ACTIVE_SOFT_TEXT_QUAD_BYTES` while keeping currently visible/seen entries warm.
+    #[inline]
     #[doc(hidden)] pub fn trim_unused(
         &mut self,
         is_mounted: impl Fn(NodeId) -> bool,
         is_seen: impl Fn(NodeId) -> bool,
     ) {
-        self.trim_pass(false, is_mounted, is_seen);
+        self.trim_pass(false, &is_mounted, &is_seen);
     }
 
     /// Drops cached quads for unkept nodes and shrinks the bucket table. When `idle_rest == false`,
     /// runs an active soft trim treating every `keep_node` match as mounted and seen.
+    #[inline]
     #[doc(hidden)] pub fn rest(&mut self, idle_rest: bool, keep_node: impl Fn(NodeId) -> bool) {
         self.trim_pass(idle_rest, &keep_node, &keep_node);
     }
 
+    #[inline(never)]
     fn trim_pass(
         &mut self,
         idle: bool,
-        keep_node: impl Fn(NodeId) -> bool,
-        is_seen: impl Fn(NodeId) -> bool,
+        keep_node: &dyn Fn(NodeId) -> bool,
+        is_seen: &dyn Fn(NodeId) -> bool,
     ) {
         self.clear_displaced();
         self.clear_spare_pool();

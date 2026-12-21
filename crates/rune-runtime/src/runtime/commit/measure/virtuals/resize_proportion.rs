@@ -75,18 +75,19 @@ enum AfterLayout {
     let forced = pass.forced();
     let allow_eager_overscan_retry = matches!(pass, Pass::First | Pass::Retry { n: ..=6 });
     let allow_window_retry = allow_eager_overscan_retry && input.windowed_pass && !input.hold_windows;
-    let prev_geom = input.prev_geom;
+    let (prev_geom, geom) = (input.prev_geom, input.geom);
     let nodes = input.nodes;
     let list_idx = input.list_idx;
     let scroll_idx = input.scroll_idx;
     let scroll_id = nodes[scroll_idx].id;
     let overscroll = nodes[scroll_idx].scroll_edges.overscroll(v.horizontal);
-    let (held, anchor_owned) = (input.held, input.anchor_owned);
+    let (held, anchor_owned, fallback_offset) = (input.held, input.anchor_owned, input.fallback_offset);
     let mode = crate::runtime::virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
         tx: input.tx,
         first: input.first,
         reduced_motion: input.reduced_motion,
         viewport: input.viewport,
+        geom,
     };
     let motion = input.motion;
     let outcome = if proportions.is_empty() {
@@ -103,11 +104,11 @@ enum AfterLayout {
                     proportions.note_anchor_shift(scroll_id, st.offset - before);
                 }
             }
-            let off = scrolls.get(&scroll_id).map_or(0.0, |st| {
+            let off = scrolls.get(&scroll_id).map_or(fallback_offset, |st| {
                 if v.horizontal { st.x.offset } else { st.offset }
             });
             let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
-                nodes, list_idx, scroll_idx, motion, v, off, held, mode,
+                nodes, geom, list_idx, scroll_idx, motion, v, off, held, mode,
             );
             v.viewport_uncovered(off, pinned)
                 || (allow_eager_overscan_retry
@@ -119,7 +120,7 @@ enum AfterLayout {
         AfterLayout::Applied => {
             let off = scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
             let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
-                nodes, list_idx, scroll_idx, motion, v, off, false, mode,
+                nodes, geom, list_idx, scroll_idx, motion, v, off, false, mode,
             );
             v.viewport_uncovered(off, pinned)
                 || (!forced && v.needs_window(off, pinned))
@@ -208,6 +209,7 @@ fn needs_resized_window_retry(
 #[doc(hidden)] pub struct ConfirmInput<'a> {
     pub committing: bool,
     pub nodes: &'a [Node],
+    pub geom: super::types::NodeGeom<'a>,
     pub list_idx: usize,
     pub scroll_idx: usize,
     pub list_path: &'a str,
@@ -223,6 +225,7 @@ fn needs_resized_window_retry(
     pub windowed_pass: bool,
     pub hold_windows: bool,
     pub prev_geom: PreMeasureScrollGeom,
+    pub fallback_offset: f64,
 }
 
 impl ResizeProportions {
@@ -409,8 +412,9 @@ impl ResizeProportions {
             entry.phase = Phase::Yielded;
             return AfterLayout::Inactive;
         }
-        let resized = (scroll.local.w - entry.old_size.0).abs() > SIZE_EPS
-            || (scroll.local.h - entry.old_size.1).abs() > SIZE_EPS;
+        let (sw, sh) = input.geom.size(scroll);
+        let resized = (sw - entry.old_size.0).abs() > SIZE_EPS
+            || (sh - entry.old_size.1).abs() > SIZE_EPS;
         if !resized {
             if entry.phase == Phase::Predicted {
                 if let Some(st) = scrolls.get_mut(&scroll.id) {
@@ -422,7 +426,7 @@ impl ResizeProportions {
             return AfterLayout::Inactive;
         }
         entry.phase = Phase::Resized;
-        let actual_max = measured_scroll_max(input.nodes, input.scroll_idx, input.list_path, v.layout_extent_correction());
+        let actual_max = measured_scroll_max(input.nodes, input.geom, input.scroll_idx, input.list_path, v.layout_extent_correction());
         entry.last_measured_max = Some(actual_max);
         let target = scaled_offset(entry.old_max, entry.proportion, actual_max);
         if let Some(st) = scrolls.get_mut(&scroll.id) {
@@ -517,7 +521,7 @@ impl RuntimeCore {
                     idx,
                     Entry {
                         id: n.id,
-                        old_size: (n.local.w, n.local.h),
+                        old_size: self.tree.geom(&self.commit.layout).size(n),
                         old_offset: st.offset,
                         old_max: st.max,
                         proportion,
@@ -607,11 +611,12 @@ fn scaled_offset(old_max: f64, proportion: f64, new_max: f64) -> f64 {
     }
 }
 
-fn measured_scroll_max(nodes: &[Node], si: usize, list_path: &str, omitted: f64) -> f64 {
-    let view = nodes[si].target;
+fn measured_scroll_max(nodes: &[Node], geom: super::types::NodeGeom<'_>, si: usize, list_path: &str, omitted: f64) -> f64 {
+    let view = geom.target(nodes, si);
     let content_h = children(nodes, si)
         .map(|c| {
             let n = &nodes[c];
+            let nt = geom.target(nodes, c);
             let extra = if omitted != 0.0
                 && (list_path == n.path
                     || (list_path.len() > n.path.len()
@@ -622,7 +627,7 @@ fn measured_scroll_max(nodes: &[Node], si: usize, list_path: &str, omitted: f64)
             } else {
                 0.0
             };
-            f64::from(n.target[1] - view[1]) + f64::from(n.target[3] - n.target[1]) + extra
+            f64::from(nt[1] - view[1]) + f64::from(nt[3] - nt[1]) + extra
         })
         .fold(0.0f64, f64::max);
     (content_h - f64::from(view[3] - view[1])).max(0.0)

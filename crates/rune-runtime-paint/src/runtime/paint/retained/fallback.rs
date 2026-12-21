@@ -24,6 +24,7 @@ impl PaintStateRetainedFallbackExt for crate::runtime::paint::state::PaintState 
     #[inline]
     fn has_untracked_recomposite_effects(&self) -> bool {
         !self.host_dot_cycles.is_empty()
+            || !self.host_carets.is_empty()
             || !self.layer_drop_shadows.is_empty()
             || !self.layer_motion_blurs.is_empty()
             || !self.layer_scroll_fade_blurs.is_empty()
@@ -619,18 +620,20 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
             .as_deref()
             .map_or(0, |p| p.frame_captures.len());
         for idx in 0..n_captures {
-            let (hit_slot, overlay_slot) = {
-                let Some(bridge) = self.paint.present.as_deref() else {
+            let (hit_slot, overlay_slot, mut occluders) = {
+                let Some(bridge) = self.paint.present.as_deref_mut() else {
                     return;
                 };
-                match &bridge.frame_captures[idx] {
-                    CapturedLayer::Eligible { content, .. } => {
-                        (content.hit_slot, content.overlay_slot)
-                    }
+                match &mut bridge.frame_captures[idx] {
+                    CapturedLayer::Eligible { content, .. } => (
+                        content.hit_slot,
+                        content.overlay_slot,
+                        std::mem::take(&mut content.overlay_occluders),
+                    ),
                     CapturedLayer::Fallback { .. } => continue,
                 }
             };
-            let mut occluders: Vec<PresentRect> = Vec::new();
+            occluders.clear();
             let mut overflowed = false;
             let push_rect = |occluders: &mut Vec<PresentRect>, pr: PresentRect| -> bool {
                 if pr.is_empty() || occluders.last() == Some(&pr) || occluders.contains(&pr) {

@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
     isSplitCallerStub,
     verifyDeterminism,
     verifySplitBuild,
 } from './check-web-split.mjs';
+
+const CLI = resolve(fileURLToPath(new URL('./check-web-split.mjs', import.meta.url)));
 
 function uleb(n) {
     const out = [];
@@ -444,7 +448,7 @@ test('verifySplitBuild rejects lingering wasm-bindgen placeholder/unused imports
             },
             settingsOpts: {
                 extraTypes: [[0x60, 0x01, 0x7f, 0x00]], // (i32) -> ()
-                imports: [['__rune_main', '__rune_host_0', 1]],
+                imports: [['m', '__rune_host_0', 1]],
             },
         });
         const res = verifySplitBuild(dir, { expectNames: false });
@@ -456,20 +460,53 @@ test('verifySplitBuild rejects lingering wasm-bindgen placeholder/unused imports
     });
 });
 
-test('verifySplitBuild requireGenericWrapper enforces a linked __rune_gen_* export/import pair', () => {
+test('verifySplitBuild requireGenericWrapper enforces a linked _w* / __rune_gen_* export/import pair', () => {
     withTempDir((dir) => {
         writeSplitFixture(dir);
         const missing = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
         assert.equal(missing.ok, false);
-        assert.ok(missing.errors.some((e) => e.includes('matched 0 __rune_gen_* wrapper')));
+        assert.ok(missing.errors.some((e) => e.includes('matched 0 _w* / __rune_gen_* wrapper')));
     });
 
-    withTempDir((dir) => {
-        writeSplitFixture(dir, {
-            mainOpts: { definedTypes: [0], exports: [['__rune_gen_42', 0]] },
-            sharedOpts: { imports: [['__rune_main', '__rune_gen_42', 0]] },
+    for (const bad of ['_m1234ABCD', '_h1234ABCD', '_g0', '_w', '_w_bad', '_w0_0']) {
+        withTempDir((dir) => {
+            writeSplitFixture(dir, {
+                mainOpts: { definedTypes: [0], exports: [[bad, 0]] },
+                sharedOpts: { imports: [['m', bad, 0]] },
+            });
+            const res = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
+            assert.equal(res.ok, false, `expected non-generic export ${bad} to be rejected`);
         });
-        const ok = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
-        assert.equal(ok.ok, true, `expected matching __rune_gen_42 pair to pass: ${ok.errors.join('; ')}`);
+    }
+
+    for (const name of ['_w0', '_w00', '_w0_1', '_w1234ABCD', '_w1234ABCD_1', '__rune_gen_42']) {
+        withTempDir((dir) => {
+            writeSplitFixture(dir, {
+                mainOpts: { definedTypes: [0], exports: [[name, 0]] },
+                sharedOpts: { imports: [['m', name, 0]] },
+            });
+            const ok = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
+            assert.equal(ok.ok, true, `expected matching ${name} pair to pass: ${ok.errors.join('; ')}`);
+        });
+    }
+});
+
+test('CLI runs when invoked through a symlinked path without firing on import (#9717)', () => {
+    withTempDir((dir) => {
+        const scriptsDirLink = join(dir, 'scripts-link');
+        symlinkSync(dirname(CLI), scriptsDirLink, process.platform === 'win32' ? 'junction' : 'dir');
+        const cliViaDirLink = join(scriptsDirLink, 'check-web-split.mjs');
+
+        const helpOut = execFileSync(process.execPath, [cliViaDirLink, '--help'], { encoding: 'utf8' });
+        assert.match(helpOut, /Usage: node scripts\/check-web-split\.mjs/);
+
+        const importerPath = join(dir, 'importer.mjs');
+        writeFileSync(
+            importerPath,
+            `import { DEFAULT_BUDGETS } from ${JSON.stringify(pathToFileURL(cliViaDirLink).href)};\n`
+            + 'process.stdout.write(`budget:${DEFAULT_BUDGETS.maxMainRawBytes}\\n`);\n',
+        );
+        const importOut = execFileSync(process.execPath, [importerPath], { encoding: 'utf8' });
+        assert.match(importOut, /^budget:\d+\n$/);
     });
 });

@@ -1,12 +1,14 @@
 //! Per-span content language splitting and `Role::TextRun` emission for the accessibility tree.
 
-#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code, unused_imports))]
 
-use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection};
+use rune_a11y::{Action as Ak, Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection};
 
 use super::runs::{Line, strip_trailing_break};
-use super::LocalLines;
-use crate::a11y::tree::{Walk, line_id, round};
+use super::{LocalLines, spoken_slice_with};
+use crate::a11y::tree::{Walk, line_id, link_id, round};
+use crate::el::TextSpec;
+use crate::runtime::semantic::SemanticView;
 use crate::text::{Language, SpanStyle};
 
 /// Whether any [`SpanStyle`] carries a non-empty content language override.
@@ -17,28 +19,84 @@ use crate::text::{Language, SpanStyle};
 
 #[doc(hidden)] pub use crate::el::flatten_lang_ranges;
 
+/// Returns sorted, disjoint `(start, end, link_index)` byte ranges for default inline `Role::Link`
+/// spans whose spoken text comes from the text run itself (`label.is_none()`, `role` is `"link"`
+/// or empty, and `a11y_replacements` is empty). Links with explicit labels (such as spoiler chips)
+/// stay unsplit so their override label is preserved intact.
+#[doc(hidden)] pub fn flatten_wrappable_links(spec: &TextSpec) -> Vec<(usize, usize, usize)> {
+    if spec.cold.links.is_empty() || !spec.cold.a11y_replacements.is_empty() {
+        return Vec::new();
+    }
+    let mut raw: Vec<(usize, usize, usize)> = spec
+        .cold
+        .links
+        .iter()
+        .enumerate()
+        .filter_map(|(k, l)| {
+            let (s, e) = (l.start as usize, l.end as usize);
+            (s < e && l.label.is_none() && (l.role == "link" || l.role.is_empty()))
+                .then_some((s, e, k))
+        })
+        .collect();
+    rune_core::sort::small_sort_unstable_by(&mut raw, |a, b| a < b);
+    let mut out = Vec::with_capacity(raw.len());
+    for (s, e, k) in raw {
+        if out.last().is_none_or(|&(_, prev_e, _)| s >= prev_e) {
+            out.push((s, e, k));
+        }
+    }
+    out
+}
+
 #[inline]
-fn lang_for_span(ranges: &[(usize, usize, Language)], start: usize, end: usize) -> Option<Language> {
+fn index_for_span<K>(ranges: &[(usize, usize, K)], start: usize, end: usize) -> Option<usize> {
     if start >= end {
         return None;
     }
-    let idx = ranges.partition_point(|&(_, b, _)| b <= start);
-    ranges.get(idx).and_then(|&(a, _, lang)| (a < end).then_some(lang))
+    let idx = ranges.partition_point(|(_, b, _)| *b <= start);
+    ranges.get(idx).and_then(|(a, _, _)| (*a < end).then_some(idx))
 }
 
-#[inline]
-fn intersects_any(ranges: &[(usize, usize, Language)], start: usize, end: usize) -> bool {
-    lang_for_span(ranges, start, end).is_some()
+trait RangeKeys {
+    fn range_count(&self) -> usize;
+    fn index_for_span(&self, start: usize, end: usize) -> Option<usize>;
+    fn same_key(&self, a: usize, b: usize) -> bool;
+    fn apply(&self, line: &mut Line, idx: Option<usize>);
 }
 
-struct LangSeg {
+const _: Option<&dyn RangeKeys> = None;
+
+struct SliceRangeKeys<'a, K, F> {
+    ranges: &'a [(usize, usize, K)],
+    set_key: &'a F,
+}
+
+impl<K: Copy + Eq, F: Fn(&mut Line, Option<K>)> RangeKeys for SliceRangeKeys<'_, K, F> {
+    fn range_count(&self) -> usize {
+        self.ranges.len()
+    }
+
+    fn index_for_span(&self, start: usize, end: usize) -> Option<usize> {
+        index_for_span(self.ranges, start, end)
+    }
+
+    fn same_key(&self, a: usize, b: usize) -> bool {
+        self.ranges[a].2 == self.ranges[b].2
+    }
+
+    fn apply(&self, line: &mut Line, idx: Option<usize>) {
+        (self.set_key)(line, idx.map(|i| self.ranges[i].2));
+    }
+}
+
+struct RangeSeg {
     c_start: usize,
     c_end: usize,
     b_start: usize,
     b_end: usize,
     sp_start: usize,
     sp_end: usize,
-    lang: Option<Language>,
+    range_idx: Option<usize>,
 }
 
 /// Splits laid-out accessibility [`Line`] runs on [`SpanStyle::span_lang`] boundaries.
@@ -62,20 +120,49 @@ struct LangSeg {
     max_runs: usize,
     rtl_from_right: bool,
 ) -> Vec<Line> {
-    if ranges.is_empty()
+    let set_key = |l: &mut Line, lang: Option<Language>| l.lang = lang;
+    let keys = SliceRangeKeys { ranges, set_key: &set_key };
+    split_lines_by_ranges(content, lines, &keys, max_runs, rtl_from_right)
+}
+
+/// Splits laid-out accessibility [`Line`] runs on pre-flattened, disjoint
+/// `(start, end, link_index)` ranges so inline link text can live inside its `Role::Link` node
+/// while preserving `line.lang`, `continues_line`, glyph offsets, and `max_runs`.
+#[doc(hidden)] pub fn split_lines_for_link_ranges(
+    content: Option<&str>,
+    lines: Vec<Line>,
+    ranges: &[(usize, usize, usize)],
+    max_runs: usize,
+    rtl_from_right: bool,
+) -> Vec<Line> {
+    let set_key = |_: &mut Line, _: Option<usize>| {};
+    let keys = SliceRangeKeys { ranges, set_key: &set_key };
+    split_lines_by_ranges(content, lines, &keys, max_runs, rtl_from_right)
+}
+
+#[inline(never)]
+fn split_lines_by_ranges(
+    content: Option<&str>,
+    lines: Vec<Line>,
+    keys: &dyn RangeKeys,
+    max_runs: usize,
+    rtl_from_right: bool,
+) -> Vec<Line> {
+    let range_count = keys.range_count();
+    if range_count == 0
         || lines.is_empty()
         || !lines
             .iter()
-            .any(|l| !l.lengths.is_empty() && intersects_any(ranges, l.range.start, l.range.end))
+            .any(|l| !l.lengths.is_empty() && keys.index_for_span(l.range.start, l.range.end).is_some())
     {
         return lines;
     }
     let total = lines.len();
-    let mut out = Vec::with_capacity((total + ranges.len() * 2).min(max_runs));
-    let mut segments: Vec<LangSeg> = Vec::new();
+    let mut out = Vec::with_capacity((total + range_count * 2).min(max_runs));
+    let mut segments: Vec<RangeSeg> = Vec::new();
     for (line_idx, mut line) in lines.into_iter().enumerate() {
         let remaining = total - line_idx - 1;
-        if line.lengths.is_empty() || !intersects_any(ranges, line.range.start, line.range.end) {
+        if line.lengths.is_empty() || keys.index_for_span(line.range.start, line.range.end).is_none() {
             out.push(line);
             continue;
         }
@@ -96,26 +183,29 @@ struct LangSeg {
             let s0 = sp_at;
             let s1 = sp_at + len_usize;
             sp_at = s1;
-            let lang = lang_for_span(ranges, b0, b1);
-            if let Some(last) = segments.last_mut().filter(|seg| seg.lang == lang) {
+            let range_idx = keys.index_for_span(b0, b1);
+            if let Some(last) = segments.last_mut().filter(|seg| {
+                seg.range_idx == range_idx
+                    || matches!((seg.range_idx, range_idx), (Some(a), Some(b)) if keys.same_key(a, b))
+            }) {
                 last.c_end = c + 1;
                 last.b_end = b1;
                 last.sp_end = s1;
             } else {
-                segments.push(LangSeg {
+                segments.push(RangeSeg {
                     c_start: c,
                     c_end: c + 1,
                     b_start: b0,
                     b_end: b1,
                     sp_start: s0,
                     sp_end: s1,
-                    lang,
+                    range_idx,
                 });
             }
         }
         if segments.len() <= 1 {
             if let Some(seg) = segments.first() {
-                line.lang = seg.lang;
+                keys.apply(&mut line, seg.range_idx);
             }
             out.push(line);
             continue;
@@ -189,7 +279,7 @@ struct LangSeg {
             } else {
                 Vec::new()
             };
-            out.push(Line {
+            let mut seg_line = Line {
                 range: seg.b_start..seg.b_end,
                 text: seg_text,
                 raw_offsets: seg_raw_offsets,
@@ -201,8 +291,10 @@ struct LangSeg {
                 rtl: line.rtl,
                 continues_line: seg_idx > 0 || line.continues_line,
                 spelling_error: line.spelling_error,
-                lang: seg.lang,
-            });
+                lang: line.lang,
+            };
+            keys.apply(&mut seg_line, seg.range_idx);
+            out.push(seg_line);
         }
     }
     out
@@ -216,7 +308,7 @@ struct LangSeg {
     node_id: rune_motion::NodeId,
     base: [f64; 2],
     w: &Walk,
-    mut emit: impl FnMut(usize, &str, AkId, AkNode, AkRect),
+    mut emit: impl FnMut(usize, usize, &str, AkId, AkNode, AkRect),
 ) {
     let mut build = |k: usize,
                      next_continues: bool,
@@ -226,6 +318,7 @@ struct LangSeg {
                      l_spelling: bool,
                      l_lang: Option<Language>,
                      l_start: usize,
+                     l_end: usize,
                      val: &str,
                      mut positions: Vec<f32>,
                      lengths: Vec<u8>,
@@ -259,7 +352,7 @@ struct LangSeg {
         if let Some(lang) = l_lang {
             run.set_language(lang.as_str());
         }
-        emit(l_start, val, id, run, bounds);
+        emit(l_start, l_end, val, id, run, bounds);
     };
     match lines {
         LocalLines::Owned(vec) => {
@@ -272,7 +365,7 @@ struct LangSeg {
                 let val = text.as_deref().unwrap_or_else(|| content.get(range.clone()).unwrap_or_default());
                 build(
                     k, next_continues, rect, rtl, continues_line, spelling_error, lang,
-                    range.start, val, positions, lengths, widths, word_starts,
+                    range.start, range.end, val, positions, lengths, widths, word_starts,
                 );
             }
         }
@@ -282,10 +375,64 @@ struct LangSeg {
                 let val = l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default());
                 build(
                     k, next_continues, l.rect, l.rtl, l.continues_line, l.spelling_error, l.lang,
-                    l.range.start, val, l.positions.clone(), l.lengths.clone(),
+                    l.range.start, l.range.end, val, l.positions.clone(), l.lengths.clone(),
                     l.widths.clone(), l.word_starts.clone(),
                 );
             }
         }
     }
+}
+
+pub(super) fn build_link_nodes(
+    view: SemanticView<'_>,
+    i: usize,
+    spec: &TextSpec,
+    w: &Walk,
+    box_base: [f64; 2],
+    local_box: [f32; 4],
+) -> Vec<Option<(AkId, AkNode)>> {
+    let n = view.node(i);
+    let boxes = view.link_boxes(i, local_box);
+    spec.cold
+        .links
+        .iter()
+        .enumerate()
+        .map(|(k, l)| {
+            let r = boxes.iter().filter(|(j, _)| *j == k).fold(None, |u: Option<[f32; 4]>, (_, r)| {
+                Some(u.map_or(*r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]))
+            })?;
+            let role = crate::a11y::roles::map(l.role, &crate::a11y::roles::RoleCtx {
+                pressable: true, focusable: true, input: false, multiline: false, secure: false, scrolls: false, modal: false,
+                default_button: false, labelled: true, keyed: true, has_text: true, image: false,
+            }).unwrap_or(Role::Link);
+            let mut link = AkNode::new(role);
+            let words = spoken_slice_with(spec, n.input.as_deref(), l.start, l.end);
+            link.set_label(l.label.as_deref().unwrap_or(words.as_ref()));
+            link.set_author_id(l.id.as_str());
+            if role == Role::Link
+                && let Some(url) = crate::runtime::selection::link_menu::link_url(spec, l)
+            {
+                link.set_url(url);
+            }
+            let bounds = AkRect {
+                x0: round(f64::from(r[0]) + box_base[0]), y0: round(f64::from(r[1]) + box_base[1]),
+                x1: round(f64::from(r[2]) + box_base[0]), y1: round(f64::from(r[3]) + box_base[1]),
+            };
+            if let Some(bounds) = w.clip_bounds(bounds, w.shift) { link.set_bounds(bounds); }
+            let disabled = view.node_disabled(i) || n.inert();
+            if disabled { link.set_disabled(); }
+            if view.allowed(i) {
+                if !disabled && spec.cold.on_link.is_some() { link.add_action(Ak::Click); }
+                if view.can_focus(i) { link.add_action(Ak::Focus); }
+                if !disabled
+                    && (spec.cold.on_link_secondary.is_some()
+                        || (!view.ancestor_has_secondary_press(i)
+                            && crate::runtime::selection::link_menu::link_address(spec, l).is_some()))
+                {
+                    link.add_action(Ak::ShowContextMenu);
+                }
+            }
+            Some((link_id(n.id, k), link))
+        })
+        .collect()
 }

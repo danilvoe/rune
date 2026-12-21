@@ -1,8 +1,9 @@
 //! `PaintKeep` slot holding (`can_hold`, `hold`, `hold_all`), idle-frame currency checks
 //! (`all_shown_current`), slot content tags, and atlas clearing for [`ImageAtlas`].
 
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+
+use rune_core::FxHashMap;
 
 use super::{Held, ImageAtlas, Placed, max_side};
 use crate::pixels::Pixels;
@@ -209,7 +210,7 @@ impl ImageAtlas {
         }
         self.pages = Vec::new();
         self.slots.clear_and_shrink();
-        self.starts = HashMap::new();
+        self.starts = FxHashMap::default();
         self.deferred_this_frame = Vec::new();
         self.deferred_prev_frame = Vec::new();
         self.dirty_pages = Vec::new();
@@ -232,6 +233,7 @@ impl ImageAtlas {
         self.unmanaged_pages.clear();
         self.budget_pages_dirty = false;
         self.budget_indices_dirty = false;
+        self.budget_scratch = Default::default();
         crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), true);
         self.sync_gauge();
         Self::notify_gpu_only_reloads(reloads);

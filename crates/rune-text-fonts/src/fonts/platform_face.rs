@@ -12,42 +12,26 @@
 //! (colour), so the CPU and GPU renderers draw it as they draw any.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use wasm_bindgen::prelude::*;
 
 use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::FontCollection as Collection;
-struct PlatformText<'a> {
-    text: &'a str,
-    size: f32,
-    weight: f32,
-    italic: bool,
-    rtl: bool,
-    language: Option<&'a str>,
-    units: &'a [u32],
-    graphemes: &'a [u32],
-}
-
-struct PlatformGlyph {
-    id: u32,
-    advance: f32,
-    x_offset: f32,
-}
-use wasm_bindgen::prelude::*;
 
 use super::web_fallback::{
     DEFAULT_WEB_SANS, PLATFORM_FAMILY_NAME, PlatformFamilyScope, format_canvas_font,
 };
+#[cfg(test)]
+use super::width_cache::{CachedWidths, SCRATCH_CAP, UnitMode, UnitPlan, WidthSource};
 use super::width_cache::{
-    CachedWidths, FontKey, MAX_SINGLE_CACHED_PREFIXES, WidthCache, collect_cacheable_prefixes,
-    sanitize_prefix,
+    PlatformGlyph, PlatformText, ShapeScratch, ShapeStore, Unit, WidthCache, shape_with,
 };
+pub(super) use super::width_cache::{UnitKey, Units};
 
 /// The family every stack ends in.
 pub const FAMILY: &[&str] = &[PLATFORM_FAMILY_NAME];
-/// The glyph that draws nothing: a unit's graphemes after the one carrying its image, a space.
-const BLANK: u32 = 1;
 
 #[wasm_bindgen(module = "/src/fonts/platform_text.js")]
 extern "C" {
@@ -128,28 +112,28 @@ pub fn shape_engine_run(
     out.into_iter().map(|g| (g.id, g.advance, g.x_offset)).collect()
 }
 
-/// What a glyph id draws: a unit of text in a style and browser CSS family stack.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Unit {
-    text: String,
-    family: String,
-    weight: u16,
-    italic: bool,
-    rtl: bool,
-    lang: String,
-    generation: u32,
+struct ShapeScratchGuard(Option<ShapeScratch>);
+
+impl ShapeScratchGuard {
+    fn take() -> Self {
+        Self(Some(SHAPE_SCRATCH.with_borrow_mut(ShapeScratch::take)))
+    }
 }
 
-#[derive(Default)]
-struct Units {
-    ids: HashMap<Unit, u32>,
-    units: Vec<Unit>,
+impl Drop for ShapeScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.0.take() {
+            s.clear_and_trim();
+            SHAPE_SCRATCH.with_borrow_mut(|slot| *slot = s);
+        }
+    }
 }
 
 thread_local! {
     static UNITS: RefCell<Units> = RefCell::default();
     static WIDTH_CACHE: RefCell<WidthCache> = RefCell::default();
     static FAMILY_SCOPE: RefCell<Option<PlatformFamilyScope>> = const { RefCell::new(None) };
+    static SHAPE_SCRATCH: RefCell<ShapeScratch> = RefCell::default();
 }
 
 struct ScopeGuard(Option<PlatformFamilyScope>);
@@ -171,27 +155,26 @@ pub fn with_family_scope<R>(scope: PlatformFamilyScope, f: impl FnOnce() -> R) -
     f()
 }
 
-fn id_of(unit: Unit) -> u32 {
-    UNITS.with_borrow_mut(|u| {
-        // One hash probe for a hit or a miss: the vacant entry inserts without hashing again.
-        let Units { ids, units } = u;
-        match ids.entry(unit) {
-            std::collections::hash_map::Entry::Occupied(slot) => *slot.get(),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                let id = units.len() as u32 + BLANK + 1;
-                units.push(slot.key().clone());
-                *slot.insert(id)
-            }
-        }
-    })
+fn id_of_borrowed(key: UnitKey<'_>) -> u32 {
+    UNITS.with_borrow_mut(|u| u.id_of_borrowed(key))
 }
 
-/// Parley's shaper for the face: one glyph per grapheme. Each unit's trailing white space is
-/// blank glyphs of their own, so a space a line hangs past its end never moves the image.
-/// Batches every unique uncached word prefix and space advance in the run into a single JS call
-/// while serving previously measured units directly from `WIDTH_CACHE`.
+struct ThreadLocalStore;
+
+impl ShapeStore for ThreadLocalStore {
+    fn with_cache<R>(&mut self, f: impl FnOnce(&mut WidthCache) -> R) -> R {
+        WIDTH_CACHE.with_borrow_mut(f)
+    }
+
+    fn intern_unit(&mut self, key: UnitKey<'_>) -> u32 {
+        id_of_borrowed(key)
+    }
+}
+
+/// Parley's shaper for the face: delegates FFI-free planning, caching, and glyph emission to
+/// [`shape_with`], keeping `WIDTH_CACHE` and `UNITS` unborrowed during the single batched
+/// `measureRun` JS call.
 fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
-    let weight = run.weight.round().clamp(1.0, 1000.0) as u16;
     let lang = run.language.unwrap_or("");
     let family = FAMILY_SCOPE.with_borrow(|scope| {
         scope
@@ -200,212 +183,23 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
             .to_owned()
     });
     let current_gen = generation();
-    let font = format_canvas_font(run.size, weight, run.italic, &family);
-    let font_key = FontKey { font: font.clone(), rtl: run.rtl, lang: lang.to_owned() };
-    let end_of = |i: usize, ends: &[u32]| ends.get(i).map_or(run.text.len(), |&e| e as usize);
-
-    #[derive(Clone, Copy)]
-    enum WidthSource {
-        Cached(usize),
-        Measured(usize),
-    }
-
-    struct UnitPlan {
-        start: usize,
-        end: usize,
-        word_end: usize,
-        first: usize,
-        last: usize,
-        inked: usize,
-        word_widths: Option<WidthSource>,
-    }
-
-    let mut plans: Vec<UnitPlan> = Vec::with_capacity(run.units.len());
-    let mut spans: Vec<u32> = Vec::new();
-    let mut prefix_ends: Vec<u32> = Vec::new();
-    // Run-local storage of cached hits so clearing `WIDTH_CACHE` at capacity during insertion
-    // can never drop widths needed by this run, plus within-run deduplication of uncached units.
-    let mut cached_widths: Vec<CachedWidths> = Vec::new();
-    let mut run_units: HashMap<(&str, usize), WidthSource> = HashMap::new();
-    let mut uncached: Vec<(&str, usize, usize)> = Vec::new();
-
-    // Track monotonic UTF-16 offset into `run.text` in O(run.text.len()).
-    let mut byte_cursor = 0usize;
-    let mut utf16_cursor = 0u32;
-    let utf16_at = |byte_pos: usize, byte_cursor: &mut usize, utf16_cursor: &mut u32| -> u32 {
-        if byte_pos > *byte_cursor {
-            *utf16_cursor += run.text[*byte_cursor..byte_pos].encode_utf16().count() as u32;
-            *byte_cursor = byte_pos;
-        }
-        *utf16_cursor
-    };
-
-    WIDTH_CACHE.with_borrow_mut(|cache| {
-        cache.sync_generation(current_gen);
-        let bucket = cache.get_bucket(&font_key);
-        for (u, &start) in run.units.iter().enumerate() {
-            let (start, end) = (start as usize, end_of(u + 1, run.units));
-            let first = run.graphemes.partition_point(|&g| (g as usize) < start);
-            let last = run.graphemes.partition_point(|&g| (g as usize) < end);
-            let graphemes = &run.graphemes[first..last];
-            let mut inked = graphemes.len();
-            while inked > 0
-                && run.text[graphemes[inked - 1] as usize..end_of(first + inked, run.graphemes)]
-                    .chars()
-                    .all(char::is_whitespace)
-            {
-                inked -= 1;
-            }
-            let word_end = end_of(first + inked, run.graphemes).min(end);
-            let word_widths = if word_end > start && inked > 0 {
-                let word = &run.text[start..word_end];
-                if let Some(&src) = run_units.get(&(word, inked)) {
-                    Some(src)
-                } else if let Some(hit) = bucket.and_then(|b| b.get(word)).filter(|w| w.len() == inked) {
-                    let idx = cached_widths.len();
-                    cached_widths.push(hit.clone());
-                    let src = WidthSource::Cached(idx);
-                    run_units.insert((word, inked), src);
-                    Some(src)
-                } else {
-                    let base = prefix_ends.len();
-                    let u16_start = utf16_at(start, &mut byte_cursor, &mut utf16_cursor);
-                    let mut utf16 = 0u32;
-                    for i in 0..inked {
-                        let from = end_of(first + i, run.graphemes).min(word_end).max(start);
-                        let to = end_of(first + i + 1, run.graphemes).min(word_end);
-                        utf16 += run.text[from..to].encode_utf16().count() as u32;
-                        prefix_ends.push(utf16);
-                    }
-                    let u16_end = utf16_at(word_end, &mut byte_cursor, &mut utf16_cursor);
-                    spans.extend_from_slice(&[u16_start, u16_end, inked as u32]);
-                    uncached.push((word, base, inked));
-                    let src = WidthSource::Measured(base);
-                    run_units.insert((word, inked), src);
-                    Some(src)
-                }
-            } else {
-                None
-            };
-            for i in inked..graphemes.len() {
-                let s_from = graphemes[i] as usize;
-                let s_to = end_of(first + i + 1, run.graphemes).min(end);
-                let space = &run.text[s_from..s_to];
-                if run_units.contains_key(&(space, 1)) {
-                    continue;
-                }
-                if let Some(hit) = bucket.and_then(|b| b.get(space)).filter(|w| w.len() == 1) {
-                    let idx = cached_widths.len();
-                    cached_widths.push(hit.clone());
-                    run_units.insert((space, 1), WidthSource::Cached(idx));
-                    continue;
-                }
-                let base = prefix_ends.len();
-                let u16_start = utf16_at(s_from, &mut byte_cursor, &mut utf16_cursor);
-                let u16_end = utf16_at(s_to, &mut byte_cursor, &mut utf16_cursor);
-                let u16_len = u16_end.saturating_sub(u16_start);
-                spans.extend_from_slice(&[u16_start, u16_end, 1]);
-                prefix_ends.push(u16_len);
-                uncached.push((space, base, 1));
-                run_units.insert((space, 1), WidthSource::Measured(base));
-            }
-            plans.push(UnitPlan { start, end, word_end, first, last, inked, word_widths });
-        }
-    });
-
-    let measured = if prefix_ends.is_empty() {
-        Vec::new()
-    } else {
-        measure_run(&font, run.text, run.rtl, lang, &spans, &prefix_ends)
-    };
-
-    if !uncached.is_empty() {
-        let mut scratch: Vec<f32> = Vec::new();
-        WIDTH_CACHE.with_borrow_mut(|cache| {
-            cache.sync_generation(current_gen);
-            for &(text, base, count) in &uncached {
-                if count > MAX_SINGLE_CACHED_PREFIXES {
-                    continue;
-                }
-                if count == 1 {
-                    if let Some(&raw) = measured.get(base) {
-                        let w = raw as f32;
-                        if w.is_finite() {
-                            cache.insert(&font_key, text, CachedWidths::Single(w));
-                        }
-                    }
-                } else if collect_cacheable_prefixes(&measured, base, count, &mut scratch)
-                    && let Some(cw) = CachedWidths::from_slice(&scratch)
-                {
-                    cache.insert(&font_key, text, cw);
-                }
-            }
-        });
-    }
-
-    let width_at = |src: WidthSource, i: usize, prev: f32| -> f32 {
-        match src {
-            WidthSource::Cached(ci) => cached_widths[ci].as_slice().get(i).copied().unwrap_or(prev),
-            WidthSource::Measured(base) => {
-                measured.get(base + i).map_or(prev, |&raw| sanitize_prefix(raw, prev))
-            }
-        }
-    };
-
-    let unit = |text: &str| {
-        id_of(Unit {
-            text: text.to_owned(),
-            family: family.clone(),
-            weight,
-            italic: run.italic,
-            rtl: run.rtl,
-            lang: lang.to_owned(),
-            generation: current_gen,
-        })
-    };
-
-    for plan in plans {
-        let graphemes = &run.graphemes[plan.first..plan.last];
-        let word = &run.text[plan.start..plan.word_end];
-        let whole = word.chars().any(joins);
-        let id = (whole && !word.is_empty()).then(|| unit(word));
-        let carrier = if run.rtl { plan.inked.saturating_sub(1) } else { 0 };
-        let mut before = 0.0f32;
-        for i in 0..plan.inked {
-            let width = plan.word_widths.map_or(before, |src| width_at(src, i, before));
-            let id = match id {
-                Some(id) if i == carrier => id,
-                Some(_) => BLANK,
-                None => unit(
-                    &run.text[graphemes[i] as usize
-                        ..end_of(plan.first + i + 1, run.graphemes).min(plan.word_end)],
-                ),
-            };
-            out.push(PlatformGlyph { id, advance: width - before, x_offset: 0.0 });
-            before = width;
-        }
-        for i in plan.inked..graphemes.len() {
-            let space = &run.text
-                [graphemes[i] as usize..end_of(plan.first + i + 1, run.graphemes).min(plan.end)];
-            let width = run_units.get(&(space, 1)).map_or(0.0, |&src| width_at(src, 0, 0.0));
-            out.push(PlatformGlyph { id: BLANK, advance: width, x_offset: 0.0 });
-        }
-    }
-}
-
-/// Whether `c` is in a script whose letters join, or stack and reorder across graphemes: Arabic,
-/// Syriac, N'Ko, Mandaic, Mongolian, Adlam, Hanifi Rohingya, the Indic scripts and Tibetan,
-/// Myanmar, Khmer and the other Brahmic scripts of Southeast Asia.
-fn joins(c: char) -> bool {
-    matches!(c as u32, 0x0600..=0x08FF | 0x0900..=0x0DFF | 0x0F00..=0x0FFF | 0x1000..=0x109F | 0x1780..=0x18AF
-        | 0x1A00..=0x1AAF | 0x1B00..=0x1C4F | 0xA800..=0xA8FF | 0xA980..=0xAAFF | 0xABC0..=0xABFF | 0xFB50..=0xFDFF
-        | 0xFE70..=0xFEFF | 0x10D00..=0x10D3F | 0x11000..=0x11FFF | 0x1E900..=0x1E95F)
+    let mut scratch_guard = ShapeScratchGuard::take();
+    let scratch = scratch_guard.0.as_mut().expect("ShapeScratchGuard active");
+    shape_with(
+        run,
+        &family,
+        current_gen,
+        scratch,
+        &mut ThreadLocalStore,
+        |font, spans, ends| measure_run(font, run.text, run.rtl, lang, spans, ends),
+        out,
+    );
 }
 
 /// A glyph's image at `size` device px, its pen `phase` px right of a whole pixel: `None` for
 /// one that draws nothing. Text is a coverage mask; colour (emoji) premultiplied RGBA.
 pub fn image(glyph: u32, size: f32, phase: f32) -> Option<Image> {
-    let unit = UNITS.with_borrow(|u| u.units.get((glyph.checked_sub(BLANK + 1)?) as usize).cloned())?;
+    let unit = UNITS.with_borrow(|u| u.get(glyph).cloned())?;
     let font = format_canvas_font(size, unit.weight, unit.italic, &unit.family);
     let bytes = rasterize(&font, &unit.text, unit.rtl, &unit.lang, f64::from(phase));
     let head = |i: usize| bytes.get(i * 4..i * 4 + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
@@ -423,8 +217,7 @@ pub fn rasterize_batch(reqs: &[(u32, f32, f32)]) -> Vec<Option<Image>> {
     let resolved: Vec<Option<(String, Unit, f64)>> = UNITS.with_borrow(|u| {
         reqs.iter()
             .map(|&(glyph, size, phase)| {
-                let idx = glyph.checked_sub(BLANK + 1)? as usize;
-                let unit = u.units.get(idx)?.clone();
+                let unit = u.get(glyph)?.clone();
                 let font = format_canvas_font(size, unit.weight, unit.italic, &unit.family);
                 Some((font, unit, f64::from(phase)))
             })
@@ -611,3 +404,7 @@ fn font() -> Vec<u8> {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "platform_face_tests.rs"]
+mod tests;

@@ -46,6 +46,7 @@ pub use rune_a11y::{
     common_filter_with_root_exception,
 };
 pub use roles::intern_role;
+pub use rune_el::a11y::A11yTextAction;
 
 #[cfg(any(
     test,
@@ -67,6 +68,106 @@ pub use crate::runtime::semantic::host_bridge::{Deactivation, Inbox, Shared};
 
 pub use rune_runtime::runtime::semantic::AccessibilityLink;
 
+/// Whether slot `i` has at least one direct child inside the same presence domain (skipping
+/// retained exiting tail slots when `i` is present), falling back to an `i + 1` probe when
+/// `SlotTopo` is stale.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn has_present_child(view: crate::runtime::semantic::SemanticView<'_>, i: usize) -> bool {
+    if view.topo_is_synced() {
+        let root_present = view.is_present(i);
+        view.children(i).any(|c| !(root_present && view.is_slot_exiting(c)))
+    } else {
+        i.checked_add(1)
+            .and_then(|next| view.get_node(next))
+            .is_some_and(|c| c.parent() == Some(i))
+    }
+}
+
+/// Visits every present slot in pre-order followed by retained exiting slots (or `0..len` when
+/// `SlotTopo` is stale).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn for_each_preorder_all(
+    view: crate::runtime::semantic::SemanticView<'_>,
+    mut visit: impl FnMut(usize),
+) {
+    if view.topo_is_synced() {
+        for i in view.walk_present().chain(view.exiting_slots()) {
+            visit(i);
+        }
+    } else {
+        for i in 0..view.nodes().len() {
+            visit(i);
+        }
+    }
+}
+
+/// Stackless reverse pre-order walk of `root`'s subtree, skipping retained exiting tail subtrees
+/// when `root` is present. Caller must ensure `view.topo_is_synced()` holds.
+#[allow(dead_code)]
+pub(crate) fn for_each_rev_preorder(
+    view: crate::runtime::semantic::SemanticView<'_>,
+    root: usize,
+    mut visit: impl FnMut(usize),
+) {
+    debug_assert!(view.topo_is_synced(), "for_each_rev_preorder requires synced SlotTopo");
+    if view.get_node(root).is_none() {
+        return;
+    }
+    let root_present = view.is_present(root);
+    let skip = |s: usize| root_present && view.is_slot_exiting(s);
+    let descend_right = |mut u: usize| -> usize {
+        while let Some(c) = view.children_rev(u).find(|&c| !skip(c)) {
+            u = c;
+        }
+        u
+    };
+    let mut cur = descend_right(root);
+    loop {
+        visit(cur);
+        if cur == root {
+            return;
+        }
+        let mut prev = view.prev_sibling(cur);
+        while let Some(s) = prev {
+            if !skip(s) {
+                break;
+            }
+            prev = view.prev_sibling(s);
+        }
+        let Some(next) = (match prev {
+            Some(p) => Some(descend_right(p)),
+            None => view.node(cur).parent(),
+        }) else {
+            return;
+        };
+        cur = next;
+    }
+}
+
+/// Visits retained exiting slots in reverse slot order followed by the present tree in reverse
+/// pre-order (or `(0..len).rev()` when `SlotTopo` is stale).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn for_each_rev_preorder_all(
+    view: crate::runtime::semantic::SemanticView<'_>,
+    mut visit: impl FnMut(usize),
+) {
+    if view.topo_is_synced() {
+        for i in view.exiting_slots().rev() {
+            visit(i);
+        }
+        if let Some(root) = view.root_slot().filter(|&r| view.is_present(r)) {
+            for_each_rev_preorder(view, root, visit);
+        }
+    } else {
+        for i in (0..view.nodes().len()).rev() {
+            visit(i);
+        }
+    }
+}
+
 /// Evaluates desktop accessibility sync pacing against `tree` dirty state and returns
 /// `Some(bounds_mode)` when a sync should execute now, or `None` when deferred.
 pub(crate) fn paced_bounds_mode(
@@ -76,13 +177,24 @@ pub(crate) fn paced_bounds_mode(
     interval: std::time::Duration,
     turn: crate::runtime::semantic::hooks::PacedTurn,
 ) -> Option<tree::BoundsMode> {
+    use crate::a11y_ext::SemanticViewA11yExt;
+
     let mut streaming = turn.live_visible && tree::streaming_active(view);
-    let mut motion = turn.live_visible && view.non_streaming_motion_active();
+    // Keep `motion` active when concurrent spatial non-streaming motion (scroll, drag,
+    // `live_size_springs`, window move, unrelated spatial `TRACKS`, or other spatial sources) runs
+    // alongside `GROWTH | REVEAL` streaming so it cannot break out of `State::Defer` into a
+    // mid-slide `BoundsMode::Emit`, while letting an active `.growth()` stack's or fading
+    // `.reveal()` node's own vertical `prop::FRAME` spring take streaming pacing (Frame-0 sync and
+    // 80 ms cooldown; commit-free frames still defer).
+    let mut motion = turn.live_visible
+        && if streaming {
+            view.spatial_motion_blocking_streaming()
+        } else {
+            view.spatial_non_streaming_motion_active()
+        };
     let pending_commit = tree::has_pending_commit(view);
-    if streaming && !turn.dragging && !turn.scroll_active && !turn.window_motion_moving {
-        motion = false;
-    }
     let commit_free_streaming = streaming
+        && !motion
         && !pending_commit
         && !matches!(*throttle, throttle::State::Holding { .. });
     let dirty = tree::dirty_state_for_turn(view, turn.dragging);
@@ -90,6 +202,9 @@ pub(crate) fn paced_bounds_mode(
         if matches!(*throttle, throttle::State::Cooldown { last_sync } if now < last_sync + interval)
             && !dirty.urgent_semantic_dirty
         {
+            if let Some(t) = view.a11y() {
+                t.pending_paced_geom.set(None);
+            }
             return None;
         }
         if !(dirty.urgent_semantic_dirty && matches!(*throttle, throttle::State::Cooldown { .. })) {
@@ -97,6 +212,27 @@ pub(crate) fn paced_bounds_mode(
             streaming = false;
         }
     }
+    let mut paced_geom = None;
+    let geom_changed = view.a11y().is_some_and(|t| {
+        let (cur, live_geom_clean) = t.observed_geom_with_clean(view);
+        paced_geom = Some((cur, live_geom_clean));
+        if t.last_observed_geom.replace(Some(cur)) == Some(cur) {
+            return false;
+        }
+        t.drawn_gen == 0
+            || t.drawn_gen != cur.drawn_gen
+            || !live_geom_clean
+            || t.stamp.as_ref().is_some_and(|last| {
+                last.live_layout != cur.live_layout
+                    || last.exiting_len != cur.exiting_len
+                    || last.presence_gen != cur.presence_gen
+                    || last.viewport != cur.viewport
+            })
+    });
+    let geometry_only_dirty = turn.live_visible
+        && !dirty.urgent_semantic_dirty
+        && !pending_commit
+        && (motion || geom_changed);
     let settling_motion = !motion
         && !streaming
         && matches!(
@@ -117,6 +253,8 @@ pub(crate) fn paced_bounds_mode(
     } else {
         let urgent = if motion {
             dirty.urgent_semantic_dirty
+        } else if !turn.live_visible {
+            true
         } else {
             *throttle != throttle::State::Rest && tree::urgent_from_dirty(view, dirty)
         };
@@ -125,12 +263,17 @@ pub(crate) fn paced_bounds_mode(
             motion,
             streaming,
             urgent,
+            geometry_only_dirty,
         }
     };
     let deadline_flush = throttle::is_defer_deadline(*throttle, event);
     let mut sync = false;
     for throttle::Effect::SyncNow in throttle::step_with_interval(throttle, event, interval) {
         sync = true;
+    }
+    if let Some(t) = view.a11y() {
+        t.pending_paced_geom
+            .set(if sync { paced_geom } else { None });
     }
     sync.then_some(if deadline_flush {
         tree::BoundsMode::ForceFlush

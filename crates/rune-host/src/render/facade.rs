@@ -3,7 +3,7 @@
 //! All `&self` / `&mut self` rendering, damage, upload, and residency methods delegate directly
 //! through `Deref<Target = rune_render_core::RendererCore>` / `DerefMut` in `render.rs`.
 
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 #[doc(hidden)] pub mod surface_backend;
 
 use super::*;
@@ -127,6 +127,26 @@ impl Renderer {
             self.core.device_key().as_u64(),
             self.core.upload_stats_epoch(),
         )
+    }
+
+    /// Nondestructive active spatial-node count and cumulative chunk-arena upload counter snapshot
+    /// tagged with this renderer's device key producer identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn fast_path_spatial_snapshot(
+        &self,
+        spatial_nodes_len: usize,
+    ) -> crate::frame::stage::SpatialFastPathSnapshot {
+        let s = self.core.chunk_arena_stats();
+        let mut snap = crate::frame::stage::SpatialFastPathSnapshot::new()
+            .with_producer(self.core.device_key().as_u64());
+        snap.spatial_nodes_active =
+            u32::try_from(spatial_nodes_len.saturating_sub(1)).unwrap_or(u32::MAX);
+        snap.spatial_upload_bytes = s.spatial_bytes_uploaded;
+        snap.chunk_hits = s.chunk_hits;
+        snap.chunk_misses = s.chunk_misses;
+        snap
     }
 
     pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Renderer {
@@ -284,7 +304,7 @@ impl Renderer {
 
     /// A window's or overlay's first native surface: lazily registers the `rune-media-surface` backend
     /// hooks and compiles its pipelines off the UI thread, calling `done` once ready.
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     #[inline]
     pub fn build_surfaces(
         &mut self,
@@ -300,7 +320,7 @@ impl Renderer {
 
     /// Prepares native-surface draws for `viewport`, lazily registering the `rune-media-surface` backend
     /// hooks on the first non-empty draw list.
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     #[inline]
     pub fn prepare_surfaces(
         &mut self,
@@ -326,7 +346,7 @@ impl Renderer {
     ///
     /// Samples the surface's already-pushed frame mailbox; it does not drive a
     /// `Player`-backed surface unless that surface is also drawn in the view tree.
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     pub fn surface_texture(
         &mut self,
         device: &rune_gpu::Device,
@@ -340,9 +360,10 @@ impl Renderer {
     }
 
     /// Uploads a [`ScaledPaint`](crate::ScaledPaint)'s images, surfaces, element shaders, fade
-    /// stops, glyph atlas changes, and instances at `scaled.size`, lazily registering the
-    /// `rune-media-surface` backend hooks when `scaled.surfaces` is non-empty.
-    #[cfg(feature = "media")]
+    /// stops, glyph atlas changes, and instances at `scaled.size` for the renderer's current
+    /// format, lazily registering the `rune-media-surface` backend hooks when `scaled.surfaces` is
+    /// non-empty. Use [`Self::prepare_scaled_for_format`] when targeting a different format.
+    #[cfg(feature = "native-surface")]
     #[inline]
     pub fn prepare_scaled<S: rune_render_core::scaled::ScaledSurface>(
         &mut self,
@@ -352,16 +373,33 @@ impl Renderer {
         atlas: &mut dyn rune_paint::atlas::GlyphAtlas,
         scaled: &rune_render_core::ScaledPaint<S>,
     ) {
+        self.prepare_scaled_for_format(device, queue, images, atlas, scaled, self.core.format());
+    }
+
+    /// Uploads a [`ScaledPaint`](crate::ScaledPaint)'s images, surfaces, element shaders, fade
+    /// stops, glyph atlas changes, and instances at `scaled.size` for destination `format`, lazily
+    /// registering the `rune-media-surface` backend hooks when `scaled.surfaces` is non-empty.
+    #[cfg(feature = "native-surface")]
+    #[inline]
+    pub fn prepare_scaled_for_format<S: rune_render_core::scaled::ScaledSurface>(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        images: &mut rune_image::pixels::ImageAtlas,
+        atlas: &mut dyn rune_paint::atlas::GlyphAtlas,
+        scaled: &rune_render_core::ScaledPaint<S>,
+        format: rune_gpu::TextureFormat,
+    ) {
         if !scaled.surfaces.is_empty() {
             surface_backend::ensure_surface_backend_hooks();
         }
         self.core
-            .prepare_scaled(device, queue, images, atlas, scaled);
+            .prepare_scaled_for_format(device, queue, images, atlas, scaled, format);
     }
 
     /// Uploads `scaled`, encodes its isolated layers, and draws `range` into `view`, lazily
     /// registering the `rune-media-surface` backend hooks when `scaled.surfaces` is non-empty.
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn draw_scaled_target_range_with<S: rune_render_core::scaled::ScaledSurface>(
@@ -387,7 +425,7 @@ impl Renderer {
     }
 
     /// Makes, times and drops every built-in pass Rune ships, in milliseconds each.
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     #[doc(hidden)]
     pub fn first_use_ms(&self, device: &rune_gpu::Device) -> Vec<(&'static str, f64)> {
         surface_backend::ensure_surface_backend_hooks();

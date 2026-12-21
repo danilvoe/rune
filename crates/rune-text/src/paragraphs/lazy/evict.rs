@@ -173,6 +173,7 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
         }
         if p.flow() == Flow::Ltr && words.len() >= GROUP_MIN_BYTES
             && let Some(fw) = ctx.fixed_wrap
+            && !fw.wrap_anywhere
             && let Some(plan) = ctx.group_plan
             && let Some(ews) = wrap_stage.filter(|e| e.stage.can_stage_groups())
             && old_wc.is_none_or(|(wc, s)| wc.lookup_hit(s, ps, pe - ps, fw.max_width).is_none())
@@ -460,12 +461,12 @@ impl TextSystem {
             (k.spans.is_none(), nf)
         };
         let fixed_wrap = (meta.allow_fixed_wrap && has_no_spans)
-            .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, laid.max_width, meta.mono_tab_columns, meta.wrap_anywhere))
+            .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, laid.max_width, meta.mono_tab_columns, meta.wrap_anywhere).and_then(|c| c.with_hanging(laid.hanging_indent)))
             .flatten();
         let floor_fw = fixed_wrap.or_else(|| {
             let nw = narrow_floor?;
             (meta.allow_fixed_wrap && has_no_spans)
-                .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, Some(nw), meta.mono_tab_columns, meta.wrap_anywhere))
+                .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, Some(nw), meta.mono_tab_columns, meta.wrap_anywhere).and_then(|c| c.with_hanging(laid.hanging_indent)))
                 .flatten()
         });
         let mut stats = {

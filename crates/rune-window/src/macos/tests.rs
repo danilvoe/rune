@@ -182,20 +182,24 @@ fn swipe_button_maps_horizontal_discrete_and_ended_swipes() {
 #[test]
 fn cursor_rect_inset_and_visibility_rules() {
     let bounds = rect(0.0, 0.0, 800.0, 600.0);
-    assert_eq!(cursor_rect_action(true, true, bounds, true, true), None);
     assert_eq!(
-        cursor_rect_action(false, true, bounds, true, true),
+        cursor_rect_action(true, bounds, false, false),
+        Some((CursorRectKind::Custom, bounds)),
+    );
+    assert_eq!(
+        cursor_rect_action(false, bounds, true, true),
         Some((CursorRectKind::Invisible, bounds)),
     );
     assert_eq!(
-        cursor_rect_action(true, false, bounds, true, false),
+        cursor_rect_action(true, bounds, true, false),
         Some((CursorRectKind::Custom, rect(4.0, 0.0, 792.0, 596.0))),
     );
     assert_eq!(
-        cursor_rect_action(true, false, bounds, true, true),
+        cursor_rect_action(true, bounds, true, true),
         Some((CursorRectKind::Custom, rect(4.0, 4.0, 792.0, 592.0))),
     );
-    assert_eq!(cursor_rect_action(true, false, rect(0.0, 0.0, 8.0, 100.0), true, true), None);
+    assert_eq!(cursor_rect_action(true, rect(0.0, 0.0, 8.0, 100.0), true, true), None);
+    assert_eq!(cursor_rect_action(true, rect(0.0, 0.0, 8.0, 8.0), true, true), None);
 
     let titled_resizable = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
     assert_eq!(cursor_rect_inset_flags(titled_resizable), (true, false));
@@ -551,13 +555,10 @@ fn event_loop_proxy_send_sync_requires_send_payload() {
     assert_send_sync::<super::event_loop::MacOsProxy<u32>>();
 }
 
-#[test]
 #[allow(unsafe_code)]
-fn rune_view_declares_native_accessibility_selectors() {
-    use std::ffi::CStr;
+fn rune_view_declared_methods() -> Vec<*mut rune_objc::Method> {
     use std::ptr;
     use std::slice;
-    use rune_objc::sel;
     use super::ffi;
     use super::view::RuneView;
 
@@ -565,15 +566,24 @@ fn rune_view_declares_native_accessibility_selectors() {
     // SAFETY: `RuneView::class()` is a registered Objective-C class; `class_copyMethodList`
     // returns a `malloc`-allocated array of `count` `Method` pointers freed below.
     let list = unsafe { ffi::class_copyMethodList(ptr::from_ref(RuneView::class()), &raw mut count) };
-    let methods: Vec<_> = if list.is_null() {
-        Vec::new()
-    } else {
-        // SAFETY: `list` points to `count` valid `*mut Method` entries allocated by libobjc.
-        let copied = unsafe { slice::from_raw_parts(list, count as usize) }.to_vec();
-        // SAFETY: `list` was allocated by `class_copyMethodList` and must be freed via `free`.
-        unsafe { ffi::free(list.cast()) };
-        copied
-    };
+    if list.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `list` points to `count` valid `*mut Method` entries allocated by libobjc.
+    let copied = unsafe { slice::from_raw_parts(list, count as usize) }.to_vec();
+    // SAFETY: `list` was allocated by `class_copyMethodList` and must be freed via `free`.
+    unsafe { ffi::free(list.cast()) };
+    copied
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn rune_view_declares_native_accessibility_selectors() {
+    use std::ffi::CStr;
+    use rune_objc::sel;
+    use super::ffi;
+
+    let methods = rune_view_declared_methods();
     let bool_enc = if cfg!(target_arch = "aarch64") { "B@:" } else { "c@:" };
     let hit_test_enc = "@@:{CGPoint=dd}";
 
@@ -606,6 +616,36 @@ fn rune_view_declares_native_accessibility_selectors() {
             "RuneView::{name} Objective-C type encoding mismatch",
         );
     }
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn rune_view_declares_keyboard_selectors_and_gates_private_key_down() {
+    use rune_objc::{Sel, sel};
+    use super::ffi;
+
+    let methods = rune_view_declared_methods();
+    let declares = |selector: Sel| {
+        methods.iter().copied().any(|m| {
+            // SAFETY: `m` is a live Objective-C `Method` returned by `class_copyMethodList`.
+            unsafe { ffi::method_getName(m) == selector }
+        })
+    };
+
+    for (name, selector) in [
+        ("acceptsFirstResponder", sel!(acceptsFirstResponder)),
+        ("keyDown:", sel!(keyDown:)),
+        ("keyUp:", sel!(keyUp:)),
+        ("flagsChanged:", sel!(flagsChanged:)),
+    ] {
+        assert!(declares(selector), "RuneView must directly declare public selector {name}");
+    }
+
+    assert_eq!(
+        declares(sel!(_wantsKeyDownForEvent:)),
+        cfg!(feature = "apple-private-apis"),
+        "RuneView must declare _wantsKeyDownForEvent: only when apple-private-apis is enabled",
+    );
 }
 
 #[test]

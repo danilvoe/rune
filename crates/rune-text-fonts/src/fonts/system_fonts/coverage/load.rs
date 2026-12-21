@@ -58,6 +58,43 @@ fn drain_uncovered(
 }
 
 impl FontState {
+    /// Monotonic count snapshot of registered fallback files and families used to detect whether
+    /// a synchronous or asynchronous fallback step actually loaded new faces.
+    #[inline]
+    pub fn fallback_loaded_snapshot(&self) -> (usize, usize, usize, u32, usize, bool) {
+        (
+            self.font_files.registered_len(),
+            self.fallbacks.system_cjk.len(),
+            self.symbol_families.len(),
+            self.scripts.count_ones(),
+            self.math.as_ref().map_or(0, Vec::len),
+            self.emoji.is_some(),
+        )
+    }
+
+    pub fn script_fallback_covers(&self, index: usize, ch: char, attributes: Attributes) -> bool {
+        let script = crate::fonts::locale::Script::from_bytes(*fallback::SCRIPT_FONTS[index].script);
+        let ids = self.fonts.fallback_families(crate::fonts::locale::FallbackKey::new(script, None));
+        !ids.is_empty() && FamilyCoverage::from_ids(ids, attributes).covers(&self.fonts, ch)
+    }
+
+    fn finish_fallback_marks(
+        &self,
+        snap_before: (usize, usize, usize, u32, usize, bool),
+        pending_before: usize,
+    ) {
+        let loaded = self.fallback_loaded_snapshot() != snap_before;
+        let queued = self.fallbacks.async_load.pending_jobs() > pending_before;
+        if self.fallbacks.async_load.has_unresolved_pending() {
+            rune_core::marks::text_missed();
+        }
+        if loaded {
+            rune_core::marks::mark("text.fallback.loaded");
+        }
+        if queued {
+            rune_core::marks::mark("text.fallback.queued");
+        }
+    }
 
     /// Loads the system fonts `text` needs and the active fonts lack, each the first time:
     /// a script's fallback (`fallback::SCRIPT_FONTS`), CJK fonts, math fonts, the colour emoji
@@ -77,6 +114,8 @@ impl FontState {
         routes: &[(std::ops::Range<usize>, fallback::Route)],
         language: Option<crate::fonts::locale::Language>,
     ) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.active_ids.record_load_fallbacks_call();
         if text.is_ascii() || !self.allows_system_fonts() {
             return;
         }
@@ -123,7 +162,7 @@ impl FontState {
                 Some((si, s.range(), FamilyCoverage::from_ids(ids, attributes)))
             })
             .collect();
-        let mut span_cjk_covs: Vec<(usize, FamilyCoverage)> = Vec::new();
+        let mut span_explicit_covs: Vec<(usize, FamilyCoverage)> = Vec::new();
         let mut script_covs: rune_core::HashMap<[u8; 4], FamilyCoverage> = rune_core::HashMap::default();
 
         let (mut math, mut emoji, mut scripts) = (false, false, Vec::new());
@@ -143,20 +182,36 @@ impl FontState {
                 route_cursor += 1;
             }
             let route = routes.get(route_cursor).filter(|(r, _)| r.start <= idx).map(|(_, r)| *r);
+            if needs_no_font(ch)
+                && ch != '\u{FE0F}'
+                && route != Some(fallback::Route::Math)
+                && !matches!(ch as u32, 0xE0020..=0xE007F)
+            {
+                continue;
+            }
             let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
             let cjk_ch = is_cjk(ch);
+            let script_idx = if cjk_ch {
+                None
+            } else {
+                fallback::SCRIPT_FONTS
+                    .iter()
+                    .position(|fonts| fonts.covers(ch))
+            };
             let mut has_span_family = false;
             if !matches!(route, Some(fallback::Route::Emoji | fallback::Route::Keyboard)) {
                 if let Some((si, _, cov)) = span_covs.iter_mut().find(|(_, r, _)| r.start <= idx && idx < r.end) {
                     has_span_family = true;
-                    let covered = if cjk_ch {
+                    // Exclude symbol/math tails so e.g. `Apple Symbols` (CJK punctuation) or
+                    // `DejaVu Sans` (Hebrew/Arabic) does not suppress loading a script fallback.
+                    let covered = if cjk_ch || script_idx.is_some() {
                         let si = *si;
-                        if let Some(pos) = span_cjk_covs.iter().position(|(k, _)| *k == si) {
-                            span_cjk_covs[pos].1.covers(&self.fonts, ch)
+                        if let Some(pos) = span_explicit_covs.iter().position(|(k, _)| *k == si) {
+                            span_explicit_covs[pos].1.covers(&self.fonts, ch)
                         } else if let Some(sf) = span_styles[si].span_family() {
                             let mut c = FamilyCoverage::from_ids(self.span_explicit_family_ids(slot, sf), attributes);
                             let hit = c.covers(&self.fonts, ch);
-                            span_cjk_covs.push((si, c));
+                            span_explicit_covs.push((si, c));
                             hit
                         } else {
                             false
@@ -183,12 +238,18 @@ impl FontState {
                     }
                 }
             }
-            if let Some(i) = fallback::SCRIPT_FONTS.iter().position(|fonts| fonts.covers(ch)) {
-                if self.scripts & (1 << i) == 0
-                    && !self.fallbacks.async_load.is_script_pending(i)
-                    && !scripts.iter().any(|&(idx, _)| idx == i)
-                {
-                    scripts.push((i, ch));
+            if let Some(i) = script_idx {
+                if self.scripts & (1 << i) == 0 {
+                    if !self.fallbacks.async_load.is_script_pending(i) {
+                        if !scripts.iter().any(|&(idx, _)| idx == i) { scripts.push((i, ch)); }
+                    } else if i < 64 {
+                        let key = super::super::async_load::PendingJobKey::Script(i as u8);
+                        if self.fallbacks.async_load.has_unpromoted(key) && !self.script_fallback_covers(i, ch, attributes) {
+                            self.fallbacks.async_load.promote_unresolved(key);
+                            self.mark_unresolved_fallback();
+                            rune_core::marks::text_missed();
+                        }
+                    }
                 }
                 continue;
             }
@@ -423,11 +484,34 @@ impl FontState {
         }
         let locale = locale.unwrap_or_else(|| language.as_ref().map(|l| l.to_string()));
         let cjk_done = cjk_done.unwrap_or_else(|| self.fallbacks.cjk.contains(&locale));
+        let snap_before = self.fallback_loaded_snapshot();
+        let pending_before = self.fallbacks.async_load.pending_jobs();
         // The first system font a launch loads, for its trace (`marks`).
         rune_core::marks::mark("text.fallback.begin");
         let _fallback = rune_text_types::profile::TextStageScope::enter(rune_text_types::profile::TextStage::SystemFallback);
+        let mut unpromoted_scripts = 0u64;
         for (i, ch) in scripts {
             self.load_script_fallback_maybe_async(i, ch, locale.as_deref());
+            if i < 64 && self.fallbacks.async_load.has_unpromoted(super::super::async_load::PendingJobKey::Script(i as u8)) {
+                unpromoted_scripts |= 1u64 << i;
+            }
+        }
+        if unpromoted_scripts != 0 {
+            for (i, sf) in fallback::SCRIPT_FONTS.iter().enumerate() {
+                if i >= 64 || (unpromoted_scripts & (1u64 << i)) == 0 { continue; }
+                let script = crate::fonts::locale::Script::from_bytes(*sf.script);
+                let ids = self.fonts.fallback_families(crate::fonts::locale::FallbackKey::new(script, None));
+                let mut cov = FamilyCoverage::from_ids(ids, attributes);
+                let uncovered = text.chars().any(|ch| {
+                    sf.covers(ch)
+                        && !script_covs.get_mut(sf.script).is_some_and(|sc| sc.covers(&self.fonts, ch))
+                        && !cov.covers(&self.fonts, ch)
+                });
+                if uncovered {
+                    self.fallbacks.async_load.promote_unresolved(super::super::async_load::PendingJobKey::Script(i as u8));
+                    self.mark_unresolved_fallback();
+                }
+            }
         }
         if !cjk.is_empty() || !cjk_more.is_empty() {
             cjk.extend(cjk_more);
@@ -489,7 +573,7 @@ impl FontState {
             #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
             if win_fast_enabled {
                 self.finish_windows_missing(missing, locale.as_deref(), missing_segoe, segoe_upgrade, style, attributes);
-                rune_core::marks::mark("text.fallback.loaded");
+                self.finish_fallback_marks(snap_before, pending_before);
                 return;
             }
             let mut symbols_ready = self.fallbacks.symbols;
@@ -535,7 +619,7 @@ impl FontState {
                 }
             }
         }
-        rune_core::marks::mark("text.fallback.loaded");
+        self.finish_fallback_marks(snap_before, pending_before);
     }
 
     /// Loads CJK fallbacks for any per-paragraph language override not yet queried in

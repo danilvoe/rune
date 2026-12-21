@@ -307,9 +307,14 @@ impl Renderer {
     ) {
         let scroll_blit = kind == ArmKind::ScrollBlit;
         let target = DamageTarget { clear, size, format, copy_dst };
-        let (policy, suppressed_unfocused, has_allocated) = {
+        let (policy, suppressed_unfocused, has_allocated, is_current) = {
             let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-            (d.policy, d.retained.is_suppressed_unfocused(), d.retained.as_allocated().is_some())
+            (
+                d.policy,
+                d.retained.is_suppressed_unfocused(),
+                d.retained.as_allocated().is_some(),
+                d.retained.is_current(),
+            )
         };
         let gate_cap = policy.exceeds_cap_for(size, format);
         let gate_pixels = (!scroll_blit && !gate_cap && policy.gates_small_area_for(size, format))
@@ -323,20 +328,45 @@ impl Renderer {
             self.arm_damage_target(device, queue, rects, target, gate_pixels, kind);
             return;
         }
-        let rect_count = rects.len().min(MAX_RECTS);
-        let (mut i32_rects, mut draw) = ([[0i32; 4]; MAX_RECTS], [[0u32; 4]; MAX_RECTS]);
-        for (k, &rect) in rects.iter().take(rect_count).enumerate() {
-            let r = u32_rect_to_i32(rect);
-            (i32_rects[k], draw[k]) = (r, rect_to_u32(&r));
-        }
-        let culled = {
-            let mut guard = lock(&self.damage);
-            let d = &mut *guard;
-            d.scratch
-                .cull_instances(&mut d.runs, instances, size, &i32_rects[..rect_count])
-        };
+        let spatial_active = self.uploads.has_active_spatial_nodes();
+        // Chunk-arena frames already cull per-chunk/sub-block inside `draw_chunks_inner` while
+        // preserving full-span pipeline selection; skip arm-time `O(N)` spatial culling there.
+        let chunk_spatial = spatial_active
+            && cfg!(any(feature = "uber-shaders", test))
+            && self.uploads.is_chunk_mode_active();
+        let spatial_viewport_ok =
+            !spatial_active || self.target_frame(None) == ([0.0, 0.0], [size.0, size.1]);
+        let (mut draw, mut armed_count) = ([[0u32; 4]; MAX_RECTS], 0usize);
+        let culled = (is_current && !chunk_spatial && spatial_viewport_ok)
+            .then(|| {
+                let rect_count = rects.len().min(MAX_RECTS);
+                let mut i32_rects = [[0i32; 4]; MAX_RECTS];
+                for (k, &rect) in rects.iter().take(rect_count).enumerate() {
+                    let r = u32_rect_to_i32(rect);
+                    (i32_rects[k], draw[k]) = (r, rect_to_u32(&r));
+                }
+                armed_count = rect_count;
+                let spatial_nodes = self.uploads.active_spatial_nodes();
+                let is_flat_core = matches!(self.uber, crate::variant::Uber::FlatCore);
+                let spatial_mode = cull::SpatialCullMode {
+                    flatten_layers: spatial_active
+                        && (is_flat_core || !crate::layers_core::fx_hooks::has_fx_renderer_hooks()),
+                    clip_ancestors: !is_flat_core,
+                };
+                let mut guard = lock(&self.damage);
+                let d = &mut *guard;
+                d.scratch.cull_instances_spatial(
+                    &mut d.runs,
+                    instances,
+                    size,
+                    &i32_rects[..rect_count],
+                    spatial_nodes,
+                    spatial_mode,
+                )
+            })
+            .flatten();
         let armed_rects = if culled.is_some() {
-            &draw[..rect_count]
+            &draw[..armed_count]
         } else {
             rects
         };

@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::Mutex;
 
-use super::{Image, ImageCache, ImageId, ImageLimits, Input, Pixels, ReloadSpec};
+use super::{Image, ImageCache, ImageId, ImageLimits, Input, Pixels, ReloadSpec, SvgFontSnapshot};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::decode::{Job, JobTarget, decode_later, wanted};
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
@@ -24,6 +24,13 @@ use crate::ImageError;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 type FetchFn = Box<dyn FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static>;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+type FetchFn = Box<dyn FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + 'static>;
+
+pub(super) enum FetchSlot {
+    Hit(Image),
+    Miss(Image),
+}
 
 /// Bounded background fetch workers for the process, kept strictly separate from `DECODING` so
 /// slow network or disk fetches never starve local image decodes.
@@ -36,11 +43,20 @@ const FETCHERS: usize = 4;
 const FETCH_AGING_INTERVAL: u64 = 8;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+enum FetchWork {
+    Bytes {
+        fetcher: FetchFn,
+        max_px: Option<u32>,
+        limits: ImageLimits,
+        svg_fonts: SvgFontSnapshot,
+    },
+    Custom(Box<dyn FnOnce() + Send + 'static>),
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 struct FetchJob {
     state: Weak<State>,
-    fetcher: FetchFn,
-    max_px: Option<u32>,
-    limits: ImageLimits,
+    work: FetchWork,
     waker: rune_core::Waker,
     /// Immutable enqueue sequence assigned when queued; drives every-8th-pop anti-starvation so
     /// repeated cache-hit touches on `State::request_seq` cannot starve long-waiting requests.
@@ -117,7 +133,7 @@ static FETCHING: Mutex<FetchQueue> = Mutex::new(FetchQueue::new());
 /// Drops a caller-supplied fetcher value inside `catch_unwind` so a panicking `Drop` on a
 /// cancelled or stranded closure cannot abort queue cleanup or strand live handles.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn drop_caught<T>(value: T) {
+pub(super) fn drop_caught<T>(value: T) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
         let why = panic
             .downcast_ref::<&str>()
@@ -138,8 +154,8 @@ fn drop_caught<T>(value: T) {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn fail_stranded_jobs(jobs: Vec<FetchJob>, skip_seq: Option<u64>, reason: &str) {
     for job in jobs {
-        let FetchJob { state, fetcher, waker, enqueued_seq, .. } = job;
-        drop_caught(fetcher);
+        let FetchJob { state, work, waker, enqueued_seq } = job;
+        drop_caught(work);
         if skip_seq == Some(enqueued_seq) {
             continue;
         }
@@ -178,6 +194,21 @@ impl Drop for LiveFetchGuard {
             );
         }
     }
+}
+
+/// Queues a custom persistent-cache/fetch task onto the dedicated [`FETCHERS`] worker pool.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) fn fetch_custom_later(
+    state: Weak<State>,
+    waker: rune_core::Waker,
+    work: impl FnOnce() + Send + 'static,
+) -> bool {
+    fetch_later(FetchJob {
+        state,
+        work: FetchWork::Custom(Box::new(work)),
+        waker,
+        enqueued_seq: 0,
+    })
 }
 
 /// Queues `job` onto the dedicated background fetch pool, starting up to [`FETCHERS`] shared-task
@@ -289,7 +320,19 @@ fn fetch_jobs() {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn run_fetch_job(job: FetchJob, live_guard: &mut LiveFetchGuard) {
-    let FetchJob { state, fetcher, max_px, limits, waker, .. } = job;
+    let FetchJob { state, work, waker, .. } = job;
+    let (fetcher, max_px, limits, svg_fonts) = match work {
+        FetchWork::Bytes { fetcher, max_px, limits, svg_fonts } => (fetcher, max_px, limits, svg_fonts),
+        FetchWork::Custom(run) => {
+            if wanted(&state) {
+                run();
+            } else {
+                drop_caught(run);
+            }
+            live_guard.disarm();
+            return;
+        }
+    };
     if !wanted(&state) {
         live_guard.disarm();
         drop_caught(fetcher);
@@ -317,12 +360,13 @@ fn run_fetch_job(job: FetchJob, live_guard: &mut LiveFetchGuard) {
         && let Some(reload_input) = crate::gpu_only::ReloadInput::from_input(&input)
     {
         *strong.reload.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(ReloadSpec { input: reload_input, waker: waker.clone() });
+            Some(ReloadSpec { input: reload_input, svg_fonts: svg_fonts.clone(), waker: waker.clone() });
     }
     drop(strong);
     if decode_later(Job {
         target: JobTarget::Image(state.clone()),
         input,
+        svg_fonts,
         waker: waker.clone(),
         ktx2_register: None,
     }) {
@@ -336,10 +380,8 @@ fn run_fetch_job(job: FetchJob, live_guard: &mut LiveFetchGuard) {
     }
 }
 
-fn call_fetcher_caught<F>(fetcher: F, max_bytes: usize) -> Result<Arc<[u8]>, ImageError>
-where
-    F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError>,
-{
+#[inline(never)]
+fn call_fetcher_caught(fetcher: FetchFn, max_bytes: usize) -> Result<Arc<[u8]>, ImageError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetcher(max_bytes))).unwrap_or_else(
         |panic| {
             let why = panic
@@ -359,7 +401,7 @@ where
     )
 }
 
-fn build_fetched_input(bytes: Arc<[u8]>, max_px: Option<u32>, limits: ImageLimits) -> Input {
+pub(super) fn build_fetched_input(bytes: Arc<[u8]>, max_px: Option<u32>, limits: ImageLimits) -> Input {
     match (max_px, limits.is_default()) {
         (None, true) => Input::Encoded(bytes),
         (None, false) => Input::EncodedLimited(bytes, Box::new(limits)),
@@ -384,7 +426,7 @@ fn validate_fetched(
     Ok(build_fetched_input(bytes, max_px, limits))
 }
 
-fn keyed_id(key: ImageId, limits: ImageLimits) -> ImageId {
+pub(super) fn keyed_id(key: ImageId, limits: ImageLimits, svg_fonts: &SvgFontSnapshot) -> ImageId {
     let mut hash = rune_core::blake3::Hasher::new();
     if limits.is_default() {
         hash.update(b"rune-keyed\0");
@@ -393,10 +435,11 @@ fn keyed_id(key: ImageId, limits: ImageLimits) -> ImageId {
         hash_limits(&mut hash, limits);
     }
     hash.update(&key);
+    svg_fonts.mix_hash(&mut hash);
     *hash.finalize().as_bytes()
 }
 
-fn keyed_scaled_id(key: ImageId, max_px: u32, limits: ImageLimits) -> ImageId {
+pub(super) fn keyed_scaled_id(key: ImageId, max_px: u32, limits: ImageLimits, svg_fonts: &SvgFontSnapshot) -> ImageId {
     let mut hash = rune_core::blake3::Hasher::new();
     if limits.is_default() {
         hash.update(b"rune-keyed-scaled\0");
@@ -407,6 +450,7 @@ fn keyed_scaled_id(key: ImageId, max_px: u32, limits: ImageLimits) -> ImageId {
         hash_limits(&mut hash, limits);
     }
     hash.update(&key);
+    svg_fonts.mix_hash(&mut hash);
     *hash.finalize().as_bytes()
 }
 
@@ -436,8 +480,9 @@ impl ImageCache {
     where
         F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static,
     {
-        let id = keyed_id(key, limits);
-        self.fetch_request(id, None, limits, fetcher)
+        let svg_fonts = SvgFontSnapshot::capture();
+        let id = keyed_id(key, limits, &svg_fonts);
+        self.fetch_request(id, None, limits, svg_fonts, fetcher)
     }
 
     /// Like [`ImageCache::fetch_keyed`], downsampling the fetched image to fit `size_pt` points
@@ -466,8 +511,22 @@ impl ImageCache {
         F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static,
     {
         let max_px = scaled_pixels(size_pt, scale);
-        let id = keyed_scaled_id(key, max_px, limits);
-        self.fetch_request(id, Some(max_px), limits, fetcher)
+        let svg_fonts = SvgFontSnapshot::capture();
+        let id = keyed_scaled_id(key, max_px, limits, &svg_fonts);
+        self.fetch_request(id, Some(max_px), limits, svg_fonts, fetcher)
+    }
+
+    #[inline(never)]
+    pub(super) fn lookup_or_insert_pending(&self, id: ImageId) -> FetchSlot {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            state.touch_request_seq();
+            return FetchSlot::Hit(Image::new(state));
+        }
+        let image = Image::new(self.new_state(id, Pixels::from_url(None, None), None));
+        entries.insert(id, Arc::downgrade(image.state()));
+        FetchSlot::Miss(image)
     }
 
     fn fetch_request<F>(
@@ -475,27 +534,38 @@ impl ImageCache {
         id: ImageId,
         max_px: Option<u32>,
         limits: ImageLimits,
+        svg_fonts: SvgFontSnapshot,
         fetcher: F,
     ) -> Image
     where
         F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static,
     {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            state.touch_request_seq();
-            return Image::new(state);
-        }
-        let image = Image::new(self.new_state(id, Pixels::from_url(None, None), None));
-        entries.insert(id, Arc::downgrade(image.state()));
-        drop(entries);
+        let image = match self.lookup_or_insert_pending(id) {
+            FetchSlot::Hit(image) => return image,
+            FetchSlot::Miss(image) => image,
+        };
+        self.fetch_request_inner(image, max_px, limits, svg_fonts, Box::new(fetcher))
+    }
+
+    #[inline(never)]
+    fn fetch_request_inner(
+        &self,
+        image: Image,
+        max_px: Option<u32>,
+        limits: ImageLimits,
+        svg_fonts: SvgFontSnapshot,
+        fetcher: FetchFn,
+    ) -> Image {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             if !fetch_later(FetchJob {
                 state: Arc::downgrade(image.state()),
-                fetcher: Box::new(fetcher),
-                max_px,
-                limits,
+                work: FetchWork::Bytes {
+                    fetcher,
+                    max_px,
+                    limits,
+                    svg_fonts,
+                },
                 waker: self.waker.clone(),
                 enqueued_seq: 0,
             }) {
@@ -531,9 +601,9 @@ impl ImageCache {
                     && let Some(state) = weak.upgrade()
                 {
                     *state.reload.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(ReloadSpec { input: reload_input, waker: wake.clone() });
+                        Some(ReloadSpec { input: reload_input, svg_fonts: svg_fonts.clone(), waker: wake.clone() });
                 }
-                let Some(decoded) = decode_input_web(input, &weak, &alive).await else {
+                let Some(decoded) = decode_input_web(input, svg_fonts, &weak, &alive).await else {
                     return;
                 };
                 let Some(state) = weak.upgrade() else {
@@ -553,9 +623,9 @@ impl ImageCache {
                         && let Some(reload_input) = crate::gpu_only::ReloadInput::from_input(&input)
                     {
                         *image.state().reload.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(ReloadSpec { input: reload_input, waker: self.waker.clone() });
+                            Some(ReloadSpec { input: reload_input, svg_fonts: svg_fonts.clone(), waker: self.waker.clone() });
                     }
-                    if let Some(decoded) = input.decode(&|| true) {
+                    if let Some(decoded) = input.decode(&svg_fonts, &|| true) {
                         image.finish(decoded);
                         (self.waker)();
                     }
@@ -573,28 +643,29 @@ impl ImageCache {
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(crate) async fn decode_input_web(
     input: Input,
+    svg_fonts: SvgFontSnapshot,
     weak: &Weak<State>,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, DecodeFailure>> {
     match input {
-        Input::Url(url, px) => from_url::fetch_and_land_in_slices(&url, px, weak, alive)
+        Input::Url(url, px) => from_url::fetch_and_land_in_slices(&url, px, &svg_fonts, weak, alive)
             .await
             .map(|res| res.map_err(DecodeFailure::from)),
         Input::UrlLimited(limited) => {
             let (url, px, limits) = *limited;
-            from_url::fetch_and_land_with_limits_in_slices(&url, px, limits, weak, alive)
+            from_url::fetch_and_land_with_limits_in_slices(&url, px, limits, &svg_fonts, weak, alive)
                 .await
                 .map(|res| res.map_err(DecodeFailure::from))
         }
         Input::UrlScaled(scaled) => {
             let (url, max_px, limits) = *scaled;
-            from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, weak, alive)
+            from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, &svg_fonts, weak, alive)
                 .await
                 .map(|res| res.map_err(DecodeFailure::from))
         }
         Input::UrlResized(resized) => {
             let (url, target, limits) = *resized;
-            from_url::fetch_and_land_scaled_in_slices(&url, target.max_px(), limits, weak, alive)
+            from_url::fetch_and_land_scaled_in_slices(&url, target.max_px(), limits, &svg_fonts, weak, alive)
                 .await
                 .map(|res| res.map_err(DecodeFailure::from))
         }
@@ -654,7 +725,7 @@ pub(crate) async fn decode_input_web(
                 .await
                 .map(|res| res.map_err(DecodeFailure::from))
         }
-        input => input.decode(alive),
+        input => input.decode(&svg_fonts, alive),
     }
 }
 

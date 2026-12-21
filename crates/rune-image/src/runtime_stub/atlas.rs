@@ -1,6 +1,6 @@
 //! Lightweight `ImageAtlas`, `ImagePage`, and upload-snapshot stubs compiled when `runtime` is off.
 
-use std::collections::HashSet;
+use rune_core::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -449,7 +449,7 @@ impl ImageAtlas {
     #[doc(hidden)]
     #[inline]
     pub fn peek_budgeted_pending_write_rects(
-        &self,
+        &mut self,
         _index: usize,
         _budget_remaining: usize,
         _deferred_uploaded_any: bool,
@@ -610,7 +610,7 @@ impl ImageAtlas {
     #[doc(hidden)]
     #[inline]
     pub fn active_gpu_slot_ptrs(&self) -> HashSet<usize> {
-        HashSet::new()
+        Default::default()
     }
 
     #[doc(hidden)]

@@ -38,8 +38,10 @@ use machine::*;
     #[doc(hidden)] pub native: bool,
     #[doc(hidden)] pub regions: Vec<([f32; 4], String)>,
     /// Instance range `instances_start..instances_end` painted by the last `update_help` pass.
-    instances_start: usize,
-    instances_end: usize,
+    #[doc(hidden)] pub instances_start: usize,
+    #[doc(hidden)] pub instances_end: usize,
+    /// Detached tooltip instances omitted from `instances` while shown in a floating host popup.
+    detached: Vec<Instance>,
     /// True while the open tooltip last painted with `alpha < 1.0` or `scale != 1.0`, so its
     /// final landing frame still runs the overlay-only redraw to settle onto atlas masks.
     fade_in_unsettled: bool,
@@ -74,26 +76,26 @@ fn decode_help(link: Option<usize>) -> HelpKind {
 /// Borrowed counterpart of [`Target`] for zero-allocation tooltip change detection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub struct TargetRef<'a> {
-    #[doc(hidden)] pub path: &'a str,
+    #[doc(hidden)] pub path: &'a types::NodePath,
     #[doc(hidden)] pub link: Option<usize>,
 }
 
 impl TargetRef<'_> {
     #[inline]
     #[doc(hidden)] pub fn from_target(target: &Target) -> TargetRef<'_> {
-        TargetRef { path: target.path.as_str(), link: target.link }
+        TargetRef { path: &target.path, link: target.link }
     }
 
     #[inline]
     #[doc(hidden)] pub fn into_owned(self) -> Target {
-        Target { path: self.path.to_owned(), link: self.link }
+        Target { path: self.path.clone(), link: self.link }
     }
 }
 
 impl Target {
     #[inline]
     #[doc(hidden)] pub fn matches(&self, other: TargetRef<'_>) -> bool {
-        self.link == other.link && self.path == other.path
+        self.link == other.link && self.path == *other.path
     }
 }
 
@@ -144,13 +146,35 @@ fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
+type RectScratch = rune_core::SmallVec<[f32; 4], 8>;
+
+/// Appends `a` minus `b` (x0 y0 x1 y1), as up to four rects, into `out`: the bands above and
+/// below `b`, then the pieces left and right of it.
+#[inline]
+fn subtract_into(a: [f32; 4], b: [f32; 4], out: &mut RectScratch) {
+    if !overlaps(a, b) {
+        out.push(a);
+        return;
+    }
+    let (y0, y1) = (b[1].max(a[1]), b[3].min(a[3]));
+    for r in [
+        [a[0], a[1], a[2], y0],
+        [a[0], y1, a[2], a[3]],
+        [a[0], y0, b[0].max(a[0]), y1],
+        [b[2].min(a[2]), y0, a[2], y1],
+    ] {
+        if r[2] > r[0] && r[3] > r[1] {
+            out.push(r);
+        }
+    }
+}
+
 /// `a` minus `b` (x0 y0 x1 y1), as up to four rects: the bands above and below `b`, then the
 /// pieces left and right of it.
 #[doc(hidden)] pub fn subtract(a: [f32; 4], b: [f32; 4]) -> Vec<[f32; 4]> {
-    if !overlaps(a, b) { return vec![a]; }
-    let (y0, y1) = (b[1].max(a[1]), b[3].min(a[3]));
-    [[a[0], a[1], a[2], y0], [a[0], y1, a[2], a[3]], [a[0], y0, b[0].max(a[0]), y1], [b[2].min(a[2]), y0, a[2], y1]]
-        .into_iter().filter(|r| r[2] > r[0] && r[3] > r[1]).collect()
+    let mut out = RectScratch::new();
+    subtract_into(a, b, &mut out);
+    out.into_vec()
 }
 
 impl capture::PointerState {
@@ -268,6 +292,7 @@ impl capture::PointerState {
                 self.help.leaving = self.help.drawn.take().filter(|_| fade_out).map(|d| (d, clock));
             }
         }
+        if self.help.leaving.is_none() && !matches!(self.help.state, Tip::Open { .. }) { self.help.detached.clear(); }
     }
 }
 
@@ -293,13 +318,56 @@ impl RuntimeCore {
 
     /// Whether the currently open tooltip belongs to a secure element or secure container.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[inline]
-    #[doc(hidden)] pub fn help_tooltip_is_secure(&self) -> bool {
-        self.pointer
-            .help
-            .state
-            .target()
-            .is_some_and(|t| self.tree.element_is_secure(&t.path))
+    #[inline] #[doc(hidden)] pub fn help_tooltip_is_secure(&self) -> bool {
+        self.pointer.help.state.target().is_some_and(|t| self.tree.element_is_secure(&t.path))
+    }
+    /// Whether an active or fading-out tooltip currently exists.
+    #[inline] #[doc(hidden)] pub fn has_visible_help(&self) -> bool {
+        self.pointer.help.tip.is_some() || matches!(self.pointer.help.state, Tip::Open { .. }) || self.pointer.help.leaving.is_some()
+    }
+    /// Clamped `[start, end)` tooltip instance range still stored inside `self.instances`.
+    #[inline] #[doc(hidden)] pub fn help_instance_range(&self) -> std::ops::Range<usize> {
+        let (s, e) = self.pointer.help_instance_range();
+        s.min(e.min(self.instances.len()))..e.min(self.instances.len())
+    }
+    /// Active and leaving tooltip instances for this frame (detached popup slice if omitted).
+    #[inline] #[doc(hidden)] pub fn help_instances(&self) -> &[Instance] {
+        if !self.has_visible_help() { return &[]; }
+        if !self.pointer.help.detached.is_empty() { return &self.pointer.help.detached; }
+        let r = self.help_instance_range();
+        if r.is_empty() { &[] } else { &self.instances[r] }
+    }
+    /// Device-pixel bounds `[x0, y0, x1, y1]` (including shadow/arrow bleed) of active/leaving tooltips.
+    #[doc(hidden)] pub fn help_instances_bounds_px(&self) -> Option<[f32; 4]> {
+        self.help_instances().iter().filter_map(Instance::quad_bounds)
+            .filter(|b| b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1]).reduce(union_rect)
+    }
+    /// Whether either the open or fading-out tooltip originates from a secure element.
+    #[inline] #[doc(hidden)] pub fn help_instances_are_secure(&self) -> bool {
+        self.help_tooltip_is_secure() || self.pointer.help.leaving.as_ref().is_some_and(|(d, _)| d.secure)
+    }
+    /// Moves the tooltip slice out of `self.instances` while a floating host popup presents it.
+    #[doc(hidden)] pub fn detach_help_instances(&mut self) -> bool {
+        let r = self.help_instance_range();
+        if r.is_empty() { return false; }
+        let start = r.start;
+        self.pointer.help.detached.clear();
+        self.pointer.help.detached.extend(self.instances.drain(r.clone()));
+        if self.track_marks && r.end <= self.marks.len() { self.marks.drain(r); }
+        self.pointer.help.instances_end = start;
+        self.invalidate_upload_prefix();
+        true
+    }
+    /// Restores previously detached tooltip instances into `self.instances` for inline rendering.
+    #[doc(hidden)] pub fn restore_detached_help_instances(&mut self) -> bool {
+        let count = self.pointer.help.detached.len();
+        if count == 0 { return false; }
+        let at = self.pointer.help.instances_start.min(self.instances.len());
+        self.instances.splice(at..at, self.pointer.help.detached.drain(..));
+        if self.track_marks && at <= self.marks.len() { self.marks.splice(at..at, std::iter::repeat_n(0, count)); }
+        (self.pointer.help.instances_start, self.pointer.help.instances_end) = (at, at + count);
+        self.invalidate_upload_prefix();
+        true
     }
 
     /// A tooltip waits for a frame at or after its delay to draw, or fades in or out.
@@ -319,8 +387,8 @@ impl RuntimeCore {
     /// The open and skip delays for `node` (and `link`), honouring `El::help_delay` / `TextHelp::delay` when set.
     fn help_delays(&self, node: Option<usize>, link: Option<usize>, look: &super::HelpLook) -> Delays {
         let open = match decode_help(link) {
-            HelpKind::Node => node.and_then(|i| self.tree.nodes.get(i)?.cold.get()?.help_delay),
-            HelpKind::Text(k) => node.and_then(|i| self.tree.nodes.get(i)?.text_spec()?.cold.helps.get(k)?.delay),
+            HelpKind::Node => node.and_then(|i| self.tree.get_node(i)?.cold.get()?.help_delay),
+            HelpKind::Text(k) => node.and_then(|i| self.tree.get_node(i)?.text_spec()?.cold.helps.get(k)?.delay),
             HelpKind::Link(_) | HelpKind::Icon(_) => None,
         };
         Delays { open: open.unwrap_or_else(|| look.delay.unwrap_or(self.help_delay)), skip: look.skip }
@@ -334,20 +402,18 @@ impl RuntimeCore {
         if key.is_empty() { return None; }
         let has_slash = key.contains('/');
         let matches = |j: usize| self.live_node_matches(j, key, has_slash);
-        let in_subtree = |j: &usize| {
-            std::iter::successors(self.tree.nodes[*j].parent(), |&p| self.tree.nodes[p].parent())
-                .any(|p| p == i)
-        };
-        (i + 1..self.tree.nodes.len())
-            .take_while(in_subtree)
-            .find(|&j| matches(j))
+        let i_present = self.tree.is_present(i);
+        self.tree
+            .walk_preorder(i)
+            .skip(1)
+            .find(|&j| !(i_present && self.tree.is_exiting(j)) && matches(j))
             .or_else(|| self.live_named(None, key))
     }
 
     /// Drawn border box `[x0, y0, x1, y1]` (window points) of node `i`'s `El::help_anchor`
     /// target, or `None` when unset, missing, exiting, unmounted, or not drawn (empty rect).
     fn help_anchor_box(&self, i: usize) -> Option<[f32; 4]> {
-        let key = self.tree.nodes[i].cold.get()?.help_anchor.as_deref()?;
+        let key = self.tree.node(i).cold.get()?.help_anchor.as_deref()?;
         let j = self.help_anchor_node(i, key)?;
         let d = self.paint.drawn.get(j).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0)?;
         Some(self.offset_rect_for_presented(j, [d[0], d[1], d[0] + d[2], d[1] + d[3]]))
@@ -356,7 +422,7 @@ impl RuntimeCore {
     /// During `build`: the line boxes of node `i`'s links that have help, for border box
     /// `rect` and clipped to `clip` (points, x0 y0 x1 y1), after the first `seq` hits.
     #[doc(hidden)] pub fn push_link_help_hits(&mut self, i: usize, rect: [f32; 4], clip: [f32; 4], seq: usize) {
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         for (k, r) in self.link_boxes_matching(i, rect, |l| l.help.is_some()) {
             let c = [r[0].max(clip[0]), r[1].max(clip[1]), r[2].min(clip[2]), r[3].min(clip[3])];
             self.hit.push_help_hit(id, c, seq, Some(k));
@@ -365,7 +431,7 @@ impl RuntimeCore {
 
     /// Line boxes in window points `(x0, y0, x1, y1)` for every `TextHelp` range of node `i`.
     #[doc(hidden)] pub fn text_help_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(spec) = n.text_spec() else { return Vec::new() };
         if spec.cold.helps.is_empty() || n.is_secure() { return Vec::new(); }
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
@@ -374,7 +440,7 @@ impl RuntimeCore {
 
     /// Line boxes in window points `(x0, y0, x1, y1)` for `TextHelp` range `k` of node `i`.
     #[doc(hidden)] pub fn text_help_boxes_for(&self, i: usize, k: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.is_secure() { return Vec::new(); }
         let Some(h) = n.text_spec().and_then(|spec| spec.cold.helps.get(k)) else { return Vec::new() };
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
@@ -384,11 +450,11 @@ impl RuntimeCore {
     /// Anchor box for `TextHelp` range `k` of node `i`, preferring this frame's clipped help hit
     /// rects so partially scrolled ranges anchor to their visible box with zero extra layout queries.
     fn text_help_anchor_box(&self, i: usize, k: usize, rect: [f32; 4]) -> Option<[f32; 4]> {
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         let tag = Some(TEXT_HELP + k);
         self.hit.help_hits().iter()
             .filter(|&&(hid, _, _, link)| hid == id && link == tag)
-            .map(|&(_, r, _, _)| r)
+            .filter_map(|&(_, r, _, _)| { let w = self.hit_screen_rect(id, r); (w[2] > w[0] && w[3] > w[1]).then_some(w) })
             .reduce(union_rect)
             .or_else(|| self.text_help_boxes_for(i, k, rect).into_iter().map(|(_, r)| r).reduce(union_rect))
     }
@@ -396,7 +462,7 @@ impl RuntimeCore {
     /// During `build`: the line boxes of node `i`'s `El::text_help` ranges, for border box `rect`
     /// and clipped to `clip` (points, x0 y0 x1 y1), after the first `seq` hits.
     #[doc(hidden)] pub fn push_text_help_hits(&mut self, i: usize, rect: [f32; 4], clip: [f32; 4], seq: usize) {
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         for (k, r) in self.text_help_boxes(i, rect) {
             let c = [r[0].max(clip[0]), r[1].max(clip[1]), r[2].min(clip[2]), r[3].min(clip[3])];
             self.hit.push_help_hit(id, c, seq, Some(TEXT_HELP + k));
@@ -406,7 +472,7 @@ impl RuntimeCore {
     /// During `build`: the squares of node `i`'s inline icons that have help, for border box
     /// `rect` and clipped to `clip` (points, x0 y0 x1 y1), after the first `seq` hits.
     #[doc(hidden)] pub fn push_icon_help_hits(&mut self, i: usize, rect: [f32; 4], clip: [f32; 4], seq: usize) {
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         for (k, r) in self.inline_icon_boxes(i, rect) {
             if self.help_text(i, Some(ICON_HELP + k)).is_none() { continue; }
             let c = [r[0].max(clip[0]), r[1].max(clip[1]), r[2].min(clip[2]), r[3].min(clip[3])];
@@ -417,9 +483,9 @@ impl RuntimeCore {
     /// The help text of node `i`, or of its link, inline icon, or `text_help` range `link`.
     #[doc(hidden)] pub fn help_text(&self, i: usize, link: Option<usize>) -> Option<&str> {
         match decode_help(link) {
-            HelpKind::Text(k) => self.tree.nodes[i].text()?.cold.helps.get(k).map(|h| h.text.as_str()),
-            HelpKind::Icon(k) => self.tree.nodes[i].text()?.cold.pills.get(k)?.bare.as_deref()?.help.as_deref(),
-            HelpKind::Link(k) => self.tree.nodes[i].text()?.cold.links.get(k)?.help.as_deref(),
+            HelpKind::Text(k) => self.tree.node(i).text()?.cold.helps.get(k).map(|h| h.text.as_str()),
+            HelpKind::Icon(k) => self.tree.node(i).text()?.cold.pills.get(k)?.bare.as_deref()?.help.as_deref(),
+            HelpKind::Link(k) => self.tree.node(i).text()?.cold.links.get(k)?.help.as_deref(),
             HelpKind::Node => self.node_help_text(i),
         }
     }
@@ -437,10 +503,7 @@ impl RuntimeCore {
     /// A scroll: hide the tooltip at once until the pointer leaves its element. A fading one
     /// would stay where it was while its element scrolls away, so none fades out, and one
     /// still fading from before goes too.
-    #[doc(hidden)] pub fn dismiss_help_on_scroll(&mut self) {
-        self.pointer.help.leaving = None;
-        self.dismiss_help_fading(false);
-    }
+    #[doc(hidden)] pub fn dismiss_help_on_scroll(&mut self) { self.pointer.help.leaving = None; self.dismiss_help_fading(false); }
 
     fn dismiss_help_fading(&mut self, fade: bool) {
         if self.pointer.help.state.target().is_some() {
@@ -449,6 +512,7 @@ impl RuntimeCore {
             let fade_out = fade && look.fade[1] > 0.0 && !self.reduced_motion;
             self.pointer.step_help(Event::Dismiss, delays, self.clock, fade_out);
         }
+        if !fade || !self.has_visible_help() { self.pointer.help.detached.clear(); }
     }
 
     /// The topmost help element under (x, y), and whether the pointer reaches it: not behind a
@@ -461,14 +525,14 @@ impl RuntimeCore {
         let h = *self.tree.node_index.get(&id)?;
         let over = self.top_hit_index_at(x, y);
         let covered = over.is_some_and(|(k, top)| {
-            k >= seq && self.tree.node_index.get(&top).is_some_and(|&t| !std::iter::successors(Some(t), |&p| self.tree.nodes[p].parent()).any(|p| p == h))
+            k >= seq && self.tree.node_index.get(&top).is_some_and(|&t| !std::iter::successors(Some(t), |&p| self.tree.node(p).parent()).any(|p| p == h))
         });
         Some((h, link, self.allowed(h) && !covered))
     }
 
     #[inline]
     fn help_target_ref(&self, i: usize, link: Option<usize>) -> TargetRef<'_> {
-        TargetRef { path: self.tree.nodes[i].path.as_str(), link }
+        TargetRef { path: &self.tree.node(i).path, link }
     }
 
     /// Whether the current pointer position changes what the tooltip machine sees, so a host
@@ -577,35 +641,60 @@ impl RuntimeCore {
         }
     }
 
-    /// The parts of help element `h`'s rect `r` that nothing interactive drawn over it (not
-    /// inside it), from hit `seq` on, covers.
-    fn unoccluded(&self, h: usize, r: [f32; 4], seq: usize) -> Vec<[f32; 4]> {
-        let mut parts = vec![self.hit_screen_rect(self.tree.nodes[h].id, r)];
+    /// Populates `parts` with the pieces of help element `h`'s rect `r` that nothing interactive
+    /// drawn over it (not inside it), from hit `seq` on, covers, reusing `scratch` to ping-pong.
+    fn unoccluded(
+        &self,
+        h: usize,
+        r: [f32; 4],
+        seq: usize,
+        parts: &mut RectScratch,
+        scratch: &mut RectScratch,
+    ) {
+        parts.clear();
+        let r = self.hit_screen_rect(self.tree.node(h).id, r);
+        if !(r[2] > r[0] && r[3] > r[1]) { return; }
+        parts.push(r);
         for &(id, o) in self.hit.hits_since(seq) {
             let o = self.hit_screen_rect(id, o);
-            if !parts.iter().any(|p| overlaps(*p, o)) { continue; }
+            if !(o[2] > o[0] && o[3] > o[1]) || !parts.iter().any(|p| overlaps(*p, o)) { continue; }
             let Some(&t) = self.tree.node_index.get(&id) else { continue };
-            if std::iter::successors(Some(t), |&p| self.tree.nodes[p].parent()).any(|p| p == h) { continue; }
-            parts = parts.into_iter().flat_map(|p| subtract(p, o)).collect();
+            if std::iter::successors(Some(t), |&p| self.tree.node(p).parent()).any(|p| p == h) { continue; }
+            scratch.clear();
+            for &p in parts.iter() {
+                subtract_into(p, o, scratch);
+            }
+            std::mem::swap(parts, scratch);
+            if parts.is_empty() { break; }
         }
-        parts
     }
 
     /// After `build`'s hits: track the rest, show or hide the tooltip and draw it.
     #[doc(hidden)] pub fn update_help(&mut self) {
         self.pointer.help.instances_start = self.instances.len();
+        self.pointer.help.detached.clear();
         self.pointer.help.fade_in_unsettled = false;
         self.pointer.help.regions.clear();
         self.pointer.help.drawn_surfaces = [None, None];
         if self.pointer.native_help(self.commit.defaults.help.is_some()) {
             // Nothing behind a modal, and only where nothing else is drawn over the element.
-            let mut regions = Vec::new();
+            // Detach before borrowing `self` so retained capacity survives across frames while a
+            // panic leaves `self.pointer.help.regions` cleanly empty.
+            let mut regions = std::mem::take(&mut self.pointer.help.regions);
+            regions.clear();
+            let (mut parts, mut scratch) = (RectScratch::new(), RectScratch::new());
             for &(id, r, seq, link) in self.hit.help_hits() {
                 let Some(&i) = self.tree.node_index.get(&id) else { continue };
                 let Some(text) = self.help_text(i, link) else { continue };
                 if self.subtree_exiting(i) || !self.allowed(i) { continue; }
                 let words = crate::el::help_words(text);
-                regions.extend(self.unoccluded(i, r, seq).into_iter().map(|p| (p, words.clone().into_owned())));
+                self.unoccluded(i, r, seq, &mut parts, &mut scratch);
+                if let Some((&last, rest)) = parts.split_last() {
+                    for &p in rest {
+                        regions.push((p, (*words).to_owned()));
+                    }
+                    regions.push((last, words.into_owned()));
+                }
             }
             self.pointer.help.regions = regions;
             self.pointer.help.tip = None;
@@ -625,7 +714,7 @@ impl RuntimeCore {
         let delays = self.help_delays(under, over_link, &look);
         let fade_out = look.fade[1] > 0.0 && !self.reduced_motion;
         self.pointer.step_help(Event::Frame { over, now: self.clock }, delays, self.clock, fade_out);
-        self.pointer.help.tip = None;
+        let prev_tip = self.pointer.help.tip.take();
         let motion = !self.reduced_motion;
         // The closed tooltip fades out first, under the next one.
         if let Some((d, at)) = self.pointer.help.leaving.take() {
@@ -633,15 +722,24 @@ impl RuntimeCore {
             if t < 1.0 {
                 let e = rune_motion::Easing::EASE_IN.eval(t);
                 let scale = d.scale + (look.fade_scale - d.scale) * e;
-                self.draw_tooltip(&Drawn { alpha: d.alpha * (1.0 - e), scale, ..d.clone() });
+                self.draw_tooltip_pose(&d, d.alpha * (1.0 - e), scale);
                 self.pointer.help.leaving = Some((d, at));
             }
         }
-        self.pointer.help.drawn = None;
+        let prev_drawn = self.pointer.help.drawn.take();
         if let Tip::Open { target, since } = &self.pointer.help.state {
             let (link, since) = (target.link, *since);
             let node = under.or_else(|| self.hover_live(&target.path));
-            if let Some(i) = node && let Some(text) = self.help_text(i, link).map(str::to_owned) {
+            let resolved = node.and_then(|i| {
+                let raw = self.help_text(i, link)?;
+                let mut text = prev_drawn.map(|d| d.text).unwrap_or_default();
+                if text != raw {
+                    text.clear();
+                    text.push_str(raw);
+                }
+                Some((i, text))
+            });
+            if let Some((i, text)) = resolved {
                 let e = self.drawn_box(i);
                 let kind = decode_help(link);
                 let anchor = match kind {
@@ -652,18 +750,18 @@ impl RuntimeCore {
                 };
                 let box_rect = anchor.unwrap_or(e);
                 if box_rect[2] <= box_rect[0] && box_rect[3] <= box_rect[1] {
-                    let path = &self.tree.nodes[i].path;
+                    let path = &self.tree.node(i).path;
                     if self.paint.note_unresolved_anchor(path, "<tooltip>") {
                         eprintln!("rune: tooltip on {path:?} skipped because its anchor rect is empty (never drawn at origin)");
                     }
                 } else {
                     let explicit_side = match kind {
-                        HelpKind::Node => self.tree.nodes[i].cold.get().and_then(|c| c.help_side),
-                        HelpKind::Text(k) => self.tree.nodes[i].text_spec().and_then(|t| t.cold.helps.get(k)?.side),
+                        HelpKind::Node => self.tree.node(i).cold.get().and_then(|c| c.help_side),
+                        HelpKind::Text(k) => self.tree.node(i).text_spec().and_then(|t| t.cold.helps.get(k)?.side),
                         HelpKind::Link(_) | HelpKind::Icon(_) => None,
                     };
                     let side = explicit_side
-                        .unwrap_or_else(|| if self.tree.nodes[i].flow() == crate::el::Flow::Rtl { crate::el::mirror_side(look.side) } else { look.side });
+                        .unwrap_or_else(|| if self.tree.node(i).flow() == crate::el::Flow::Rtl { crate::el::mirror_side(look.side) } else { look.side });
                     let t = if motion && look.fade[0] > 0.0 { ((self.clock - since) / look.fade[0]) as f32 } else { 1.0 };
                     let e_in = rune_motion::Easing::EASE_OUT.eval(t.clamp(0.0, 1.0));
                     let icons = if link.is_none() { self.node_help_icons(i, text.len()) } else { Vec::new() };
@@ -672,7 +770,18 @@ impl RuntimeCore {
                     let [x, y, w, h] = self.draw_tooltip(&d);
                     self.pointer.help.fade_in_unsettled =
                         motion && (t < 1.0 || (d.scale - 1.0).abs() > 1e-4);
-                    self.pointer.help.tip = Some((crate::el::help_words(&d.text).into_owned(), [x, y, w, h]));
+                    let words = crate::el::help_words(&d.text);
+                    let tip_text = match prev_tip {
+                        Some((mut buf, _)) => {
+                            if buf != *words {
+                                buf.clear();
+                                buf.push_str(&words);
+                            }
+                            buf
+                        }
+                        None => words.into_owned(),
+                    };
+                    self.pointer.help.tip = Some((tip_text, [x, y, w, h]));
                     self.pointer.help.drawn = Some(d);
                 }
             }

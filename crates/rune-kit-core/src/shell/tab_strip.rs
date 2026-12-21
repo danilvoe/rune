@@ -189,6 +189,13 @@ impl<'a, S: 'static> TabItem<'a, S> {
         /// drop-onto is disabled.
         [some] allow_drop_onto(allow: bool) => core.allow_drop_onto;
     }
+    /// Accessible label for this tab's close button, overriding [`TabWords::close`] (and the
+    /// localized [`rune::Label::CloseTab`] fallback). Blank values restore the default fallback so
+    /// the close button is never unnamed.
+    pub fn close_label(mut self, label: impl Into<String>) -> Self {
+        self.core.close_label = crate::nonblank(label);
+        self
+    }
     /// Sets the tab's explicit unshrunk horizontal width in points in place of measuring its
     /// title, for a tab that draws its own title (for example inside [`Self::decorate`]). Applies
     /// to unpinned horizontal tabs in [`TabOverflow::Scroll`] and [`TabOverflow::ShrinkThenScroll`]
@@ -552,7 +559,7 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         self.core.tab_radius = Some(crate::tokens::metrics::non_neg(radius));
         self
     }
-    crate::containers::table::scroll_bar_setters!(core.scroll_bar);
+    crate::containers::scroll_bar_setters!(core.scroll_bar);
     /// Pointer travel (points) before a tab or group drag starts (default `4.0`), also forwarded
     /// as [`El::click_slop`] on tabs and group headers and [`El::drag_threshold`] for orthogonal
     /// child-chip drag handoff. Negative and non-finite values clamp to `0.0`.

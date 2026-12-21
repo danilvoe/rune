@@ -75,6 +75,8 @@ struct FrameStamp {
     loop_nodes: Vec<usize>,
     live_spatial_nodes: Vec<usize>,
     live_spatial_digest: u64,
+    live_region_nodes: Vec<usize>,
+    live_region_digest: u64,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub last_refresh_scanned: usize,
     /// Monotonic counter bumped when a direct spatial scene property (e.g. zero-spring
@@ -105,6 +107,7 @@ struct FrameStamp {
     /// generation, text-fill generation, label epoch, focus path, inline-link index, caret
     /// selection digest, and quantized CSS-pixel bounds bits it was read at.
     #[doc(hidden)] pub focus_at: (u64, u64, u64, u64, u64, Option<String>, Option<usize>, u64, [u32; 4]),
+    #[doc(hidden)] pub focus_owner: Option<(u64, String, bool)>,
     #[doc(hidden)] pub focus_json: String,
 }
 

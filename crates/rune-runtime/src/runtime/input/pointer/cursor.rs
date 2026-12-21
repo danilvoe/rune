@@ -47,7 +47,7 @@ const _: () = {
 
 impl RuntimeCore {
     #[doc(hidden)] pub fn pointer_move(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
-        self.move_pointer(app, x, y, true, true);
+        self.observe_pointer_move(x, y, |rt| rt.move_pointer(app, x, y, true, true));
     }
 
     /// Queues `Action::PointerMove` for every allowed ancestor of `top` (including `top`) whose
@@ -63,7 +63,7 @@ impl RuntimeCore {
         let mut single: Option<usize> = None;
         let mut count = 0usize;
         for i in focus::ancestor_indices(&self.tree.nodes, Some(top)) {
-            if self.tree.nodes[i]
+            if self.tree.node(i)
                 .handlers
                 .get()
                 .is_some_and(|h| h.on_pointer_move.is_some())
@@ -80,13 +80,13 @@ impl RuntimeCore {
         // already confirmed its single hit entry contains `(x, y)`.
         if count == 1
             && single == Some(top)
-            && self.tree.nodes[top]
+            && self.tree.node(top)
                 .text()
                 .is_none_or(|t| t.cold.links.is_empty())
         {
             let point = self.pointer_event(top, x, y);
             self.frame.queue.push(Action::PointerMove(
-                self.tree.nodes[top].path.to_string(),
+                self.tree.node(top).path.clone(),
                 point,
             ));
             return;
@@ -96,7 +96,7 @@ impl RuntimeCore {
             if self.hit_contains(id, rect, x, y)
                 && let Some(&i) = self.tree.node_index.get(&id)
                 && self.allowed(i)
-                && self.tree.nodes[i]
+                && self.tree.node(i)
                     .handlers
                     .get()
                     .is_some_and(|h| h.on_pointer_move.is_some())
@@ -108,7 +108,7 @@ impl RuntimeCore {
         for i in matched {
             let point = self.pointer_event(i, x, y);
             self.frame.queue.push(Action::PointerMove(
-                self.tree.nodes[i].path.to_string(),
+                self.tree.node(i).path.clone(),
                 point,
             ));
         }
@@ -155,7 +155,7 @@ impl RuntimeCore {
         self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
         self.autoscroll_moved(x, y);
         let in_vp = self.in_viewport(x, y);
-        if in_vp {
+        if in_vp && was_left {
             self.pointer.set_left(false);
         }
         // Retained hit testing depends on `present_event_time_s()` and presenter frames
@@ -173,7 +173,7 @@ impl RuntimeCore {
         };
         let known_hover_top = match known_top {
             Some(None) => Some(None),
-            Some(Some(i)) if !self.tree.nodes[i].focus.hover_below => Some(Some(i)),
+            Some(Some(i)) if !self.tree.node(i).focus.hover_below => Some(Some(i)),
             _ => None,
         };
         self.refresh_hover_with_top(x, y, known_top);
@@ -225,7 +225,11 @@ impl RuntimeCore {
             self.step_mouse_long_press_move(x, y);
         }
         let Some(held) = self.pointer.press.held() else {
-            if self.edit.selectable.phase.drag_active() {
+            if self.edit.text_drag.is_engaged() {
+                if drag_move {
+                    self.step_text_drag_move(app, x, y, true);
+                }
+            } else if self.edit.selectable.phase.drag_active() {
                 self.pointer.scroll_drag.clear_pending();
                 self.selection_drag(x, y);
                 self.edge_scroll_moved(x, y);
@@ -248,7 +252,7 @@ impl RuntimeCore {
         }
         if self.edit.text_drag.is_engaged() {
             if drag_move {
-                self.step_text_drag_move(x, y, true);
+                self.step_text_drag_move(app, x, y, true);
             }
             return known_hover_top;
         }
@@ -313,6 +317,7 @@ impl RuntimeCore {
                     .path()
                     .is_some_and(|p| self.virtual_drag_alive(p))
             {
+                let mut hit_updated = false;
                 if (moved || was_left || claimed)
                     && let Some(held) = self
                         .pointer
@@ -321,9 +326,13 @@ impl RuntimeCore {
                         .filter(|h| h.hit != capture::Hit::Cancelled)
                 {
                     held.hit = held.hit.step(capture::HitEvent::Moved { inside: false });
+                    hit_updated = true;
+                }
+                if hit_updated {
+                    self.sync_pressing_observer_bounds(false);
                 }
                 if drag_move
-                    && let Some(path) = self.pointer.press.path().map(str::to_owned)
+                    && let Some(path) = self.pointer.press.path().map(types::NodePath::from)
                 {
                     let (dx, dy) = (x - at.0, y - at.1);
                     let [lx, ly] = [d.start_x + dx, d.start_y + dy];
@@ -349,8 +358,8 @@ impl RuntimeCore {
             return known_hover_top;
         };
         let (id, r, has_drag) = (
-            self.tree.nodes[i].id,
-            self.tree.nodes[i].target,
+            self.tree.node(i).id,
+            self.node_target(i),
             is_drag && !self.node_disabled(i) && self.drags_with(i, button),
         );
         // A hit rect is where the element was drawn (after scrolling); `target` is its
@@ -372,11 +381,10 @@ impl RuntimeCore {
             if let Some(held) = self.pointer.press.held_mut() {
                 held.hit = held.hit.step(capture::HitEvent::Moved { inside });
             }
+            self.sync_pressing_observer_bounds(inside);
         }
-        if has_drag
-            && drag_move
-            && let Some(path) = self.pointer.press.path().map(str::to_owned)
-        {
+        if has_drag && drag_move && self.pointer.press.is_held() {
+            let path = self.tree.node(i).path.clone();
             let (dx, dy) = (x - at.0, y - at.1);
             let [lx, ly] = self.to_local(i, x, y);
             let d = Drag {
@@ -436,7 +444,7 @@ impl RuntimeCore {
         let prev_edge = self.edit.selectable.edge.running();
         let prev_drag_edge = self.scroll.drag_edge.running();
         let prev_autoscroll = self.pointer.autoscroll_armed();
-        let known_hover_top = self.move_pointer_inner(app, x, y, true, true);
+        let known_hover_top = self.observe_pointer_move(x, y, |rt| rt.move_pointer_inner(app, x, y, true, true));
         if (!was_dirty && self.commit.dirty)
             || self.frame.queue.len() != queued
             || self.pointer.press_inside() != capture_inside
@@ -476,7 +484,7 @@ impl RuntimeCore {
     /// waits for the release.
     #[inline]
     #[doc(hidden)] pub fn pointer_captured(&self) -> bool {
-        self.pointer.captured() || self.edit.selectable.phase.drag_active()
+        self.pointer.captured() || self.edit.selectable.phase.drag_active() || self.edit.text_drag.is_engaged()
     }
 
     /// The host's window content top-left in desktop pixels; `None` where it has none.
@@ -601,6 +609,7 @@ impl RuntimeCore {
             self.pointer.pos = None;
         } else {
             self.pointer.set_left(true);
+            if self.pointer.pressing() { self.sync_pressing_observer_bounds(false); }
         }
         if self.pointer.app_drag.has_hover() || crate::app_drag::is_globally_active() {
             self.app_drag_pointer_leave();
@@ -661,7 +670,7 @@ impl RuntimeCore {
             && self.paint.drawn.len() == self.tree.nodes.len()
             && self.paint.inh_scratch.len() == self.tree.nodes.len()
         {
-            for i in 0..self.tree.nodes.len() {
+            for i in self.tree.walk_present() {
                 if !self.is_disabled_control(i) || self.subtree_exiting(i) || !self.allowed(i) {
                     continue;
                 }

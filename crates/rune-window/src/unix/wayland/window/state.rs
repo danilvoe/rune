@@ -2,10 +2,6 @@
 //! `wl_shell_surface` fallback for compositors without `xdg_wm_base`) and [`PlatformWindow`].
 
 
-use std::ffi::c_void;
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use rune_wayland::backend::ObjectId;
 use rune_wayland::protocol::wl_callback::WlCallback;
 use rune_wayland::protocol::wl_compositor::WlCompositor;
@@ -38,19 +34,15 @@ use rune_wayland::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::
 
 use crate::cursor::Cursor;
 use crate::dpi::{LogicalPosition, LogicalSize};
-use crate::event_loop::NotSupportedError;
 #[cfg(feature = "wayland-full")]
 use crate::icon::Icon;
 #[cfg(feature = "wayland-full")]
 use crate::window::{CursorGrabMode, ImePurpose};
-use crate::window::{AsyncRequestSerial, Theme, WaylandWmState, WindowButtons, WindowId};
+use crate::window::{Theme, WindowButtons, WindowId};
 
 #[cfg(feature = "wayland-full")]
 use super::super::icon::ToplevelIcon;
-use super::super::state::{ActivationTokenData, WaylandState};
-use super::WaylandWindow;
-
-static ACTIVATION_SERIAL: AtomicU64 = AtomicU64::new(1);
+use super::super::state::WaylandState;
 
 use super::configure::{
     ActiveTouches, ConfigureOutcome, ConfirmedConfigure, PendingConfigure, XdgDecorationMode,
@@ -596,71 +588,5 @@ impl WaylandWindowState {
         }
         self.wl_surface.destroy();
         self.conn.flush().ok();
-    }
-}
-
-impl WaylandWindow {
-    pub(crate) fn request_activation_token(&self) -> Result<AsyncRequestSerial, NotSupportedError> {
-        let st = self.state.lock().unwrap();
-        let Some(act) = st.xdg_activation.as_ref() else {
-            return Err(NotSupportedError::with_reason("xdg_activation_v1 is not supported"));
-        };
-        let serial = AsyncRequestSerial::new(ACTIVATION_SERIAL.fetch_add(1, Ordering::Relaxed));
-        let token =
-            act.get_activation_token(&st.qh, ActivationTokenData::Request { window_id: self.window_id, serial });
-        token.set_surface(&st.wl_surface);
-        token.commit();
-        st.conn.flush().ok();
-        Ok(serial)
-    }
-
-    pub(crate) fn wayland_xdg_toplevel(&self) -> Option<NonNull<c_void>> {
-        let st = self.state.lock().unwrap();
-        let toplevel = st.xdg_toplevel.as_ref()?;
-        NonNull::new(toplevel.id().as_ptr().cast())
-    }
-
-    pub(crate) fn wayland_xdg_surface(&self) -> Option<NonNull<c_void>> {
-        let st = self.state.lock().unwrap();
-        let xdg_surface = st.xdg_surface.as_ref()?;
-        NonNull::new(xdg_surface.id().as_ptr().cast())
-    }
-
-    pub(crate) fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)> {
-        let st = self.state.lock().unwrap();
-        Some((0, 0, st.size.width, st.size.height))
-    }
-
-    pub(crate) fn wayland_content_corner_radius(&self) -> f32 {
-        self.state.lock().unwrap().effective_corner_radius()
-    }
-
-    pub(crate) fn wayland_set_content_corner_radius(&self, radius: f32) {
-        let mut st = self.state.lock().unwrap();
-        let radius = if radius.is_finite() && radius > 0.0 { radius } else { 0.0 };
-        if st.content_corner_radius != radius {
-            st.content_corner_radius = radius;
-            st.reload_opaque_region();
-            st.conn.flush().ok();
-        }
-    }
-
-    pub(crate) fn wayland_has_client_side_frame(&self) -> bool {
-        false
-    }
-
-    pub(crate) fn wayland_wm_state(&self) -> Option<WaylandWmState> {
-        let st = self.state.lock().unwrap();
-        let toplevel = st.xdg_toplevel.as_ref()?;
-        let version = toplevel.version();
-        st.last_configure.map(|c| c.wm_state(version))
-    }
-
-    pub(crate) fn wayland_pointer_position(&self) -> Option<(f64, f64)> {
-        let pos = {
-            let st = self.state.lock().unwrap();
-            st.entered_pointers.last().map(|p| p.position)
-        }?;
-        (pos.x.is_finite() && pos.y.is_finite()).then_some((pos.x, pos.y))
     }
 }

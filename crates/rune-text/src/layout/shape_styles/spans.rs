@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::rc::Rc;
 
 use crate::engine::Feature as FontFeature;
 use crate::fonts::css::FontFamilyName;
@@ -11,14 +12,196 @@ use crate::layout::span::merge_features;
 use crate::layout::span_map::SpanMap;
 use crate::{Span, SpanFamily, SpanStyle, TextSystem, family_list, named_list, named_list_uses_system_mono};
 
-use super::{PLATFORM_FAMILY, clear_vec, into_owned_family};
+use super::super::shape::compose::resolve_family_stack_split;
+use super::{FamilyStack, FamilyStackCache, PLATFORM_FAMILY, clear_vec, into_owned_family};
+
+/// Collects valid UTF-8 byte ranges of `spans` that override font size, when at least one
+/// flattened [`crate::SpanStyle`] requests [`crate::LineHeightMode::Relative`].
+pub(crate) fn resized_span_ranges(
+    text: &str,
+    spans: &[crate::Span],
+    flat_styles: &[crate::SpanStyle],
+) -> Vec<Range<usize>> {
+    if !flat_styles
+        .iter()
+        .any(|s| s.span_line_height_mode() == Some(crate::LineHeightMode::Relative))
+    {
+        return Vec::new();
+    }
+    spans
+        .iter()
+        .filter(|s| s.start < s.end && s.size.is_some())
+        .map(|s| (s.start as usize).min(text.len())..(s.end as usize).min(text.len()))
+        .filter(|r| !r.is_empty() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
+        .collect()
+}
+
+pub(in crate::layout) fn layout_has_notdef(layout: &crate::BrokenParagraph) -> bool {
+    if !layout.shaped.has_notdef {
+        debug_assert!(
+            !layout.shaped.glyphs.iter().any(|g| g.id == 0)
+                && !layout
+                    .shaped
+                    .clusters
+                    .iter()
+                    .any(|c| c.is_inline_glyph() && c.glyph_data == 0),
+            "ShapedParagraph::has_notdef is false despite .notdef glyph",
+        );
+        return false;
+    }
+    for line in layout.lines() {
+        for item in line.items() {
+            if let crate::PositionedItem::GlyphRun(gr) = item {
+                if crate::is_hidden_size(gr.run().font_size()) {
+                    continue;
+                }
+                if gr.glyphs().any(|g| g.id == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+pub(in crate::layout) fn record_layout_notdef(
+    layout: &crate::BrokenParagraph,
+    text: &str,
+    font_state: &mut crate::fonts::FontState,
+) {
+    let mut found = false;
+    for line in layout.lines() {
+        for item in line.items() {
+            let crate::PositionedItem::GlyphRun(gr) = item else { continue };
+            if crate::is_hidden_size(gr.run().font_size()) { continue; }
+            for cluster in gr.run().clusters() {
+                if !cluster.glyphs().any(|g| g.id == 0) { continue; }
+                found = true;
+                let mut recorded = false;
+                if let Some(slice) = text.get(cluster.text_range()) {
+                    for ch in slice.chars().filter(|ch| !ch.is_control()) {
+                        font_state.fallbacks.record_unresolved_char(ch);
+                        recorded = true;
+                    }
+                }
+                if !recorded { font_state.fallbacks.mark_unresolved_overflow(); }
+                if font_state.fallbacks.unresolved_overflow {
+                    font_state.has_unresolved_fallback = true;
+                    return;
+                }
+            }
+        }
+    }
+    if found { font_state.has_unresolved_fallback = true; }
+}
+
+#[inline]
+pub(super) fn engine_stack_bytes(s: &crate::engine::FamilyStack) -> usize {
+    match s {
+        crate::engine::FamilyStack::Inline { .. } => 0,
+        crate::engine::FamilyStack::Heap { items, .. } => {
+            items.capacity().saturating_mul(std::mem::size_of::<crate::FamilyId>())
+        }
+        crate::engine::FamilyStack::Shared { items, .. } => (2 * std::mem::size_of::<usize>())
+            .saturating_add(items.len().saturating_mul(std::mem::size_of::<crate::FamilyId>())),
+    }
+}
+
+impl FamilyStackCache {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn ids_valid(
+        &self,
+        slot: usize,
+        rc: &Rc<[FontFamilyName<'static>]>,
+        primary_len: usize,
+        identity: (u64, u64),
+        invalidation_epoch: u64,
+        system_mono_epoch: u64,
+        alias_len: usize,
+        shaped_epoch: u64,
+    ) -> bool {
+        if !self.valid
+            || self.collection_identity != identity
+            || self.invalidation_epoch != invalidation_epoch
+            || self.system_mono_epoch != system_mono_epoch
+            || self.alias_len != alias_len
+            || self.shaped_epoch != shaped_epoch
+        {
+            return false;
+        }
+        let cached = match slot {
+            0 => self.sans.as_ref(),
+            1 => self.mono.as_ref(),
+            2 => self.system_mono.as_ref(),
+            _ => None,
+        };
+        cached.is_some_and(|(c_rc, c_len)| Rc::ptr_eq(c_rc, rc) && *c_len == primary_len)
+    }
+}
+
+impl TextSystem {
+    /// Resolves `stack` to engine [`crate::engine::FamilyStack`] IDs, reusing the cached slot on
+    /// [`FamilyStackCache`] for shared `Sans`, `Mono`, and `SystemMono` stacks whenever collection
+    /// identity, epochs, alias count, and the cached `Rc` stack still match.
+    pub(in crate::layout) fn resolve_cached_family_ids(
+        &mut self,
+        family: Family,
+        stack: &FamilyStack,
+    ) -> crate::engine::FamilyStack {
+        let (slot, rc, primary_len) = match (family, stack) {
+            (Family::Sans, FamilyStack::Shared(rc, n)) => (0, rc, *n),
+            (Family::Mono, FamilyStack::Shared(rc, n)) => (1, rc, *n),
+            (Family::SystemMono, FamilyStack::Shared(rc, n)) => (2, rc, *n),
+            _ => {
+                return resolve_family_stack_split(
+                    &self.font_state.fonts,
+                    &self.font_state.family_aliases,
+                    stack.as_slice(),
+                    stack.primary_len(),
+                );
+            }
+        };
+        let identity = self.font_state.fonts.cache_identity();
+        let valid = self.family_stacks.ids_valid(
+            slot,
+            rc,
+            primary_len,
+            identity,
+            self.font_state.invalidation_epoch,
+            self.font_state.system_mono_epoch,
+            self.font_state.family_aliases.len(),
+            self.shaped_epoch,
+        );
+        if valid && let Some(cached) = &self.family_stacks.resolved_ids[slot] {
+            #[cfg(test)]
+            {
+                self.family_stacks.id_hits += 1;
+            }
+            return cached.clone();
+        }
+        let ids = resolve_family_stack_split(
+            &self.font_state.fonts,
+            &self.font_state.family_aliases,
+            rc,
+            primary_len,
+        );
+        if valid && self.font_state.fonts.cache_identity() == identity {
+            self.family_stacks.resolved_ids[slot] = Some(ids.clone());
+            self.family_stacks.sync_gauge();
+        }
+        ids
+    }
+}
 
 /// Pre-resolved family stacks and OpenType feature lists ready to push onto Parley's
 /// `RangedBuilder`.
 #[derive(Default)]
 pub(crate) struct ResolvedSpanStyles {
     /// Per-`SpanStyle` family overrides `(clamped_range, stack)`.
-    pub(crate) families: Vec<(Range<usize>, Vec<FontFamilyName<'static>>)>,
+    pub(crate) families: Vec<(Range<usize>, FamilyStack)>,
     pub(crate) family_primary_lens: Vec<usize>,
     /// Per-`SpanStyle` OpenType feature overrides `(clamped_range, features)`.
     pub(crate) features: Vec<(Range<usize>, Vec<FontFeature>)>,
@@ -31,7 +214,7 @@ pub(crate) struct ResolvedSpanStyles {
     /// Per-script fallback stacks `(subrange, stack)` with each run's own families first,
     /// followed by the app's registered script fallbacks, followed by mono-script, symbol,
     /// math, and platform fallbacks.
-    pub(crate) scripts: Vec<(Range<usize>, Vec<FontFamilyName<'static>>)>,
+    pub(crate) scripts: Vec<(Range<usize>, FamilyStack)>,
     pub(crate) script_primary_lens: Vec<usize>,
     /// App-registered `Zmth` (math) fallback families, tried ahead of system `MATH_FAMILIES`
     /// on `Route::Math` ranges.
@@ -219,6 +402,7 @@ impl TextSystem {
     ) {
         resolved.clear();
         let len = text.len();
+        let mut synced_stacks = false;
 
         // 1. Per-span family & feature overrides.
         for s in flat_styles {
@@ -229,8 +413,12 @@ impl TextSystem {
             }
             let range = start..end;
             if let Some(fam) = s.span_family() {
-                let (own, is_mono) = self.own_family_names(SpanFamilyRef::from_span(fam));
-                let (stack, primary_len) = self.finish_family_stack(own, None, is_mono);
+                if !synced_stacks {
+                    self.sync_family_stacks();
+                    synced_stacks = true;
+                }
+                let stack = self.resolve_family_stack_synced(SpanFamilyRef::from_span(fam));
+                let primary_len = stack.primary_len();
                 resolved.families.push((range.clone(), stack));
                 resolved.family_primary_lens.push(primary_len);
             }
@@ -332,8 +520,23 @@ impl TextSystem {
                     } else {
                         SpanFamilyRef::from_tok(style.family)
                     };
-                    let (own, is_mono) = self.own_family_names(family_ref);
-                    let (stack, primary_len) = self.finish_family_stack(own, Some(*tag), is_mono);
+                    let has_script_fb = self
+                        .font_state
+                        .script_fallbacks
+                        .get(tag)
+                        .is_some_and(|names| !names.is_empty());
+                    let stack = if has_script_fb {
+                        let (own, is_mono) = self.own_family_names(family_ref);
+                        let (vec, primary_len) = self.finish_family_stack(own, Some(*tag), is_mono);
+                        FamilyStack::Owned(vec, primary_len)
+                    } else {
+                        if !synced_stacks {
+                            self.sync_family_stacks();
+                            synced_stacks = true;
+                        }
+                        self.resolve_family_stack_synced(family_ref)
+                    };
+                    let primary_len = stack.primary_len();
                     resolved.scripts.push((a..b, stack));
                     resolved.script_primary_lens.push(primary_len);
                 }
@@ -343,7 +546,7 @@ impl TextSystem {
 }
 
 #[derive(Clone, Copy)]
-enum SpanFamilyRef<'a> {
+pub(super) enum SpanFamilyRef<'a> {
     Sans,
     Mono,
     SystemMono,
@@ -360,12 +563,235 @@ impl<'a> SpanFamilyRef<'a> {
         }
     }
 
-    fn from_tok(f: Family) -> Self {
+    pub(super) fn from_tok(f: Family) -> Self {
         match f {
             Family::Sans => Self::Sans,
             Family::Mono => Self::Mono,
             Family::SystemMono => Self::SystemMono,
             Family::Named(list) => Self::Named(list),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fonts_tests::system_fonts::tests::{make_test_font, register_test_font};
+
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+    #[test]
+    fn span_family_reuses_family_stack_cache_and_matches_uncached() {
+        let mut ts = TextSystem::with_config(
+            crate::FontConfig::new()
+                .families("Inter", "IBM Plex Mono")
+                .system_fonts(false)
+                .fonts(&[INTER, PLEX]),
+        );
+        ts.font_state.symbol_families.clear();
+        ts.font_state.system_mono = Some(vec!["SysMonoTest".to_owned()]);
+        register_test_font(&mut ts, make_test_font("SpanCacheTest", &['a', 'b'], false));
+        register_test_font(&mut ts, make_test_font("MockSym", &['*'], false));
+        ts.font_state.push_symbol_family_for_test("MockSym", false);
+
+        let named_list_str = "SpanCacheTest, IBM Plex Mono";
+        let families = [
+            SpanFamily::Sans,
+            SpanFamily::Mono,
+            SpanFamily::SystemMono,
+            SpanFamily::Named(named_list_str.to_owned()),
+        ];
+        let text = "abcdefghijkl";
+        let flat: Vec<SpanStyle> = families
+            .iter()
+            .enumerate()
+            .map(|(i, fam)| SpanStyle::new(i * 3, i * 3 + 3).family(fam.clone()))
+            .collect();
+        let style = TextStyle::new(14.0, 400.0);
+        let empty_mono = SpanMap::empty();
+        let mut resolved = ResolvedSpanStyles::default();
+        let mut mono_ranges = Vec::new();
+        let mut cuts = Vec::new();
+
+        ts.resolve_span_and_script_styles_into(
+            text, &[], &flat, &[], style, &[], &[], None, false, &empty_mono,
+            &mut resolved, &mut mono_ranges, &mut cuts,
+        );
+        assert_eq!(resolved.families.len(), families.len());
+        assert_eq!(ts.family_stacks.named_len(), 1);
+        for (i, fam) in families.iter().enumerate() {
+            let (own, is_mono) = ts.own_family_names(SpanFamilyRef::from_span(fam));
+            let (expected, expected_primary) = ts.finish_family_stack(own, None, is_mono);
+            assert_eq!(resolved.families[i].1.as_slice(), expected.as_slice(), "stack mismatch for {fam:?}");
+            assert_eq!(resolved.family_primary_lens[i], expected_primary, "primary_len mismatch for {fam:?}");
+        }
+
+        // Repeating the same spans, adding an unmapped script run, and querying the matching
+        // base `Family::Named` stack must all hit `FamilyStackCache` with zero extra builds.
+        let builds_warm = ts.family_stacks.builds;
+        let unmapped_script = [(0..3, *b"Grek")];
+        ts.resolve_span_and_script_styles_into(
+            text, &[], &flat, &unmapped_script, style, &[], &[], None, false, &empty_mono,
+            &mut resolved, &mut mono_ranges, &mut cuts,
+        );
+        assert_eq!(ts.family_stacks.builds, builds_warm);
+        let (own_grek, mono_grek) = ts.own_family_names(SpanFamilyRef::Sans);
+        let (exp_grek, exp_grek_len) = ts.finish_family_stack(own_grek, Some(*b"Grek"), mono_grek);
+        assert_eq!(resolved.scripts.len(), 1);
+        assert_eq!(resolved.scripts[0].1.as_slice(), exp_grek.as_slice());
+        assert!(matches!(resolved.scripts[0].1, FamilyStack::Shared(..)));
+        assert!(std::ptr::eq(resolved.scripts[0].1.as_ptr(), resolved.families[0].1.as_ptr()));
+        assert_eq!(resolved.script_primary_lens[0], exp_grek_len);
+
+        let (base_named, _) = ts.resolve_base_family_stacks(Family::Named(named_list_str), false);
+        assert_eq!(ts.family_stacks.builds, builds_warm);
+        assert_eq!(base_named.as_slice(), resolved.families[3].1.as_slice());
+        assert!(std::ptr::eq(base_named.as_ptr(), resolved.families[3].1.as_ptr()));
+
+        // Duplicate spans with the same `SpanFamily` share the exact same `FamilyStack::Shared`
+        // backing slice pointer (Rc clone only, no per-span `Vec` or `String` clone).
+        for (i, fam) in families.iter().enumerate() {
+            let dup_flat = [
+                SpanStyle::new(0, 3).family(fam.clone()),
+                SpanStyle::new(3, 6).family(fam.clone()),
+            ];
+            let mut dup_resolved = ResolvedSpanStyles::default();
+            ts.resolve_span_and_script_styles_into(
+                text, &[], &dup_flat, &[], style, &[], &[], None, false, &empty_mono,
+                &mut dup_resolved, &mut mono_ranges, &mut cuts,
+            );
+            assert_eq!(dup_resolved.families.len(), 2);
+            let a = &dup_resolved.families[0].1;
+            let b = &dup_resolved.families[1].1;
+            assert!(matches!(a, FamilyStack::Shared(..)), "expected shared stack for {fam:?}");
+            assert!(matches!(b, FamilyStack::Shared(..)), "expected shared stack for {fam:?}");
+            assert!(
+                !a.is_empty() && a.len() == b.len() && std::ptr::eq(a.as_ptr(), b.as_ptr()),
+                "duplicate span family must share backing slice for {fam:?}",
+            );
+            assert!(
+                std::ptr::eq(a.as_ptr(), resolved.families[i].1.as_ptr()),
+                "duplicate span family must reuse cached backing slice for {fam:?}",
+            );
+        }
+        assert_eq!(ts.family_stacks.builds, builds_warm);
+
+        // A registered script fallback still takes the script-insertion path before tail fallbacks.
+        assert!(ts.set_script_fallback(*b"Cyrl", "SpanCacheTest"));
+        let mapped_script = [(0..3, *b"Cyrl")];
+        ts.resolve_span_and_script_styles_into(
+            text, &[], &flat, &mapped_script, style, &[], &[], None, false, &empty_mono,
+            &mut resolved, &mut mono_ranges, &mut cuts,
+        );
+        let (own_cyrl, mono_cyrl) = ts.own_family_names(SpanFamilyRef::Sans);
+        let (exp_cyrl, exp_cyrl_len) = ts.finish_family_stack(own_cyrl, Some(*b"Cyrl"), mono_cyrl);
+        assert_eq!(resolved.scripts.len(), 1);
+        assert_eq!(resolved.scripts[0].1.as_slice(), exp_cyrl.as_slice());
+        assert!(matches!(resolved.scripts[0].1, FamilyStack::Owned(..)));
+        assert_eq!(resolved.script_primary_lens[0], exp_cyrl_len);
+        assert!(exp_cyrl[..exp_cyrl_len].contains(&FontFamilyName::named("SpanCacheTest")));
+
+        // Mutating symbol_families invalidates cached span stacks.
+        let builds_before_mut = ts.family_stacks.builds;
+        ts.font_state.symbol_families.push("MockSym2");
+        ts.resolve_span_and_script_styles_into(
+            text, &[], &flat[..1], &[], style, &[], &[], None, false, &empty_mono,
+            &mut resolved, &mut mono_ranges, &mut cuts,
+        );
+        assert!(ts.family_stacks.builds > builds_before_mut);
+        assert!(resolved.families[0].1.contains(&FontFamilyName::named("MockSym2")));
+    }
+    #[test]
+    fn resolved_base_family_ids_cache_hits_and_invalidates() {
+        use crate::fonts::blob::FontBlob;
+        use crate::fonts::collection::{FontCollection, FontInfoOverride};
+
+        let named = |s: &str| Some(FontInfoOverride { family_name: Some(s.into()), ..Default::default() });
+        let mut ts = TextSystem::with_config(
+            crate::FontConfig::new()
+                .families("Inter", "IBM Plex Mono")
+                .system_fonts(false)
+                .fonts(&[INTER, PLEX]),
+        );
+        ts.font_state.symbol_families.clear();
+
+        let (sans, mono) = ts.resolve_base_family_stacks(Family::Sans, true);
+        let mono = mono.expect("mono stack");
+        let hits0 = ts.family_stacks.id_hits;
+        let ids1 = ts.resolve_cached_family_ids(Family::Sans, &sans);
+        assert_eq!(ts.family_stacks.id_hits, hits0);
+        let ids2 = ts.resolve_cached_family_ids(Family::Sans, &sans);
+        assert_eq!(ids1, ids2);
+        assert_eq!(ts.family_stacks.id_hits, hits0 + 1);
+
+        let mids1 = ts.resolve_cached_family_ids(Family::Mono, &mono);
+        let mids2 = ts.resolve_cached_family_ids(Family::Mono, &mono);
+        assert_eq!(mids1, mids2);
+        assert_eq!(ts.family_stacks.id_hits, hits0 + 2);
+
+        // `Family::Named` and `FamilyStack::Owned` bypass the base ID cache.
+        let owned = FamilyStack::Owned(sans.as_slice().to_vec(), sans.primary_len());
+        assert_eq!(ts.resolve_cached_family_ids(Family::Sans, &owned), ids1);
+        assert_eq!(ts.resolve_cached_family_ids(Family::Named("Inter"), &sans), ids1);
+        assert_eq!(ts.family_stacks.id_hits, hits0 + 2);
+
+        // `invalidation_epoch` and `system_mono_epoch` bumps invalidate without returning stale IDs.
+        ts.font_state.invalidation_epoch = ts.font_state.invalidation_epoch.wrapping_add(1);
+        let _ = ts.resolve_cached_family_ids(Family::Sans, &sans);
+        assert_eq!(ts.family_stacks.id_hits, hits0 + 2);
+        let (sans, _) = ts.resolve_base_family_stacks(Family::Sans, false);
+        let _ = ts.resolve_cached_family_ids(Family::Sans, &sans);
+        let _ = ts.resolve_cached_family_ids(Family::Sans, &sans);
+        assert_eq!(ts.family_stacks.id_hits, hits0 + 3);
+        ts.font_state.system_mono_epoch = ts.font_state.system_mono_epoch.wrapping_add(1);
+        let _ = ts.resolve_cached_family_ids(Family::Sans, &sans);
+        assert_eq!(ts.family_stacks.id_hits, hits0 + 3);
+
+        // Equal-`family_count` swap with reversed IDs must never return stale `FamilyId`s.
+        let inter = FontBlob::from_static(INTER);
+        let plex = FontBlob::from_static(PLEX);
+        let mut col_ab = FontCollection::new();
+        let a_ab = col_ab.register_fonts(inter.clone(), named("A"))[0].0;
+        let _ = col_ab.register_fonts(plex.clone(), named("B"));
+        let mut col_ba = FontCollection::new();
+        let _ = col_ba.register_fonts(plex, named("B"));
+        let a_ba = col_ba.register_fonts(inter, named("A"))[0].0;
+        assert_ne!(a_ab, a_ba);
+        assert_eq!(col_ab.family_count(), col_ba.family_count());
+
+        ts.set_families("A", "B");
+        ts.font_state.fonts = col_ab;
+        let (sans_ab, _) = ts.resolve_base_family_stacks(Family::Sans, false);
+        assert_eq!(ts.resolve_cached_family_ids(Family::Sans, &sans_ab).as_slice(), &[a_ab]);
+        ts.font_state.fonts = col_ba;
+        assert_eq!(ts.resolve_cached_family_ids(Family::Sans, &sans_ab).as_slice(), &[a_ba]);
+
+        // Adding an alias invalidates via `alias_len`.
+        let (sans_ba, _) = ts.resolve_base_family_stacks(Family::Sans, false);
+        let _ = ts.resolve_cached_family_ids(Family::Sans, &sans_ba);
+        let hits_before_alias = ts.family_stacks.id_hits;
+        assert!(ts.font_state.family_aliases.record_requested(&ts.font_state.fonts, "AliasA", &[a_ba]));
+        let _ = ts.resolve_cached_family_ids(Family::Sans, &sans_ba);
+        assert_eq!(ts.family_stacks.id_hits, hits_before_alias);
+
+        // Spilled `Shared` (`> 8` families) tracks exact `heap_bytes` and drops to 0 on `rest()`.
+        let mut names = Vec::new();
+        for i in 0..10 {
+            let fam = format!("ManyFam{i}");
+            register_test_font(&mut ts, make_test_font(&fam, &['a'], false));
+            names.push(fam);
+        }
+        let joined = names.join(", ");
+        ts.set_families(&joined, "B");
+        let (big_stack, _) = ts.resolve_base_family_stacks(Family::Sans, false);
+        let big_ids = ts.resolve_cached_family_ids(Family::Sans, &big_stack);
+        assert!(matches!(big_ids, crate::engine::FamilyStack::Shared { .. }));
+        if procwatch::gauges_enabled() {
+            assert_eq!(ts.family_stacks.gauge_bytes(), ts.family_stacks.heap_bytes());
+        }
+        ts.rest();
+        assert_eq!(ts.family_stacks.heap_bytes(), 0);
+        assert_eq!(ts.family_stacks.gauge_bytes(), 0);
     }
 }

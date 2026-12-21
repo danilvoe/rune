@@ -13,11 +13,11 @@ const PAGE_AREA: f32 = 0.5;
 impl types::TreeState {
     /// The innermost keyed element around node `i`, `i` included, that covers a page's share
     /// of the window.
-    fn page_of(&self, mut i: usize, viewport: (f32, f32)) -> Option<usize> {
+    fn page_of(&self, geom: types::NodeGeom<'_>, mut i: usize, viewport: (f32, f32)) -> Option<usize> {
         let area = (viewport.0 * viewport.1 * PAGE_AREA).max(1.0);
         loop {
             let n = &self.nodes[i];
-            let [x0, y0, x1, y1] = n.target;
+            let [x0, y0, x1, y1] = geom.target(&self.nodes, i);
             if n.key.is_some() && (x1 - x0) * (y1 - y0) >= area { return Some(i); }
             i = n.parent()?;
         }
@@ -80,7 +80,8 @@ impl RuntimeCore {
             Action::AnyPress(p, ..) => ("on_any_press", 2, Some(p)),
             Action::Link(p, ..) => ("on_link", 3, Some(p)),
             Action::LinkSecondary(p, ..) => ("on_link_secondary", 3, Some(p)),
-            Action::Dismiss(p) | Action::ScrimWheelDismiss(p) => ("dismiss", 3, Some(p)),
+            Action::Dismiss(p) => ("dismiss", 3, Some(p)),
+            Action::ScrimWheelDismiss(p) => ("dismiss", 3, Some(p.as_str())),
             Action::Key { .. } | Action::Keymap(input::keymap::KeymapAction::Replay { .. }) | Action::Physical(..) => (if editing() { "key_edit" } else { "key" }, 3, focused),
             Action::Keymap(input::keymap::KeymapAction::Dispatch(_)) => ("on_action", 3, focused),
             Action::Ime(_) | Action::EditCommands(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) => ("key_edit", 3, focused),
@@ -92,9 +93,9 @@ impl RuntimeCore {
             Action::LongPress(p, _) => ("on_long_press", 3, Some(p)),
             Action::LongPressDrag(p, _) => ("on_long_press_drag", 2, Some(p)),
             Action::EdgeDrag(p, _) => ("on_edge_drag", 2, Some(p)),
-            Action::Wheel(w) => ("on_wheel", 2, w.chain.as_deref().and_then(|c| c.first()).map(String::as_str)),
+            Action::Wheel(w) => ("on_wheel", 2, w.chain.as_deref().and_then(|c| c.first()).map(types::NodePath::as_str)),
             Action::WheelRepost(_) => ("on_wheel", 2, None),
-            Action::Gesture(chain, _) => ("gesture", 2, chain.first().map(String::as_str)),
+            Action::Gesture(chain, _) => ("gesture", 2, chain.first().map(types::NodePath::as_str)),
             Action::Touch(ev) => ("on_touch", 2, ev.path()),
             Action::GestureArena(ev) => ("on_gesture_arena", 2, Some(ev.path.as_str())),
             Action::Hover(p) => ("on_hover", 1, Some(p)),
@@ -107,7 +108,7 @@ impl RuntimeCore {
             _ => return None,
         };
         let at = path.and_then(|p| self.tree.index_of_path(p));
-        let page = at.and_then(|i| self.tree.page_of(i, self.viewport)).map(|i| self.tree.nodes[i].path.as_str());
+        let page = at.and_then(|i| self.tree.page_of(self.geom(), i, self.viewport)).map(|i| self.tree.nodes[i].path.as_str());
         let modal = self.active_modal().map(|i| self.tree.nodes[i].path.as_str());
         self.commit.watch.interaction.note(name, rank, path, page, modal)
         }

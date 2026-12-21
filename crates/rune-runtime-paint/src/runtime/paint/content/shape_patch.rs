@@ -12,6 +12,7 @@
 
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
+mod cold;
 #[doc(hidden)] pub mod splice;
 
 use super::*;
@@ -92,6 +93,10 @@ use super::*;
     /// `PaintKeep` recording so two windows sharing one `Rc<ShapeBuilder>` remain isolated even
     /// after non-recording or non-spliceable passes.
     #[doc(hidden)] pub painted_revs: HashMap<NodeId, (u32, u64)>,
+    /// Uniquely owned, cleared `Rc<Shape>` spare buffers keyed by `NodeId` for double-buffered
+    /// staged shape splices in `loop_step` (keeps `VersionedShapeSlot` `Copy` and leaves
+    /// `ShapeBuilder::cached` untouched until commit).
+    #[doc(hidden)] pub staged_shape_spares: HashMap<NodeId, std::rc::Rc<crate::Shape>>,
     #[doc(hidden)] pub pending_shape_slot: Option<PendingShapeSlot>,
     #[doc(hidden)] pub node_unshiftable_shape: bool,
     #[doc(hidden)] pub retained_unshiftable_shape: bool,
@@ -241,37 +246,16 @@ impl PaintFastState {
     /// quiet follow-up frames—including paragraph-retirement drains—stay on `IdleBuildSkip::Skipped`.
     /// Explicit invalidations (e.g. idle atlas reclaim) call [`Self::invalidate_idle`] first.
     #[doc(hidden)] pub fn rest(&mut self, idle_rest: bool, tree: &types::TreeState) {
-        if idle_rest { self.idle_stamp = None; }
-        self.upload_prefix.invalidate();
-        self.pending_shape_slot = None;
-        self.shape_slots.retain(|id, _| tree.node_index.contains_key(id));
-        self.painted_revs.retain(|id, _| tree.node_index.contains_key(id));
-        crate::runtime::rest::shrink_clear(&mut self.splice_scratch, 32);
-        if self.idle_stamp.is_some() && self.headless_geom_only {
-            crate::runtime::rest::shrink_vec(&mut self.headless_pixels, 16);
-            crate::runtime::rest::shrink_vec(&mut self.headless_shape_revs, 16);
-        } else {
-            crate::runtime::rest::shrink_clear(&mut self.headless_pixels, 16);
-            crate::runtime::rest::shrink_clear(&mut self.headless_shape_revs, 16);
-        }
+        self.rest_cold(idle_rest, tree);
     }
 
     #[doc(hidden)] pub fn release_hidden(&mut self) {
-        self.idle_stamp = None;
-        self.upload_prefix.invalidate();
-        self.pending_shape_slot = None;
-        self.shape_slots = HashMap::default();
-        self.painted_revs = HashMap::default();
-        self.splice_scratch = Vec::new();
-        self.headless_pixels = Vec::new();
-        self.headless_shape_revs = Vec::new();
+        self.release_hidden_cold();
     }
 
     #[inline]
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
-        self.shape_slots.capacity().saturating_mul(std::mem::size_of::<(NodeId, VersionedShapeSlot)>() + 1)
-            .saturating_add(self.painted_revs.capacity().saturating_mul(std::mem::size_of::<(NodeId, (u32, u64))>() + 1))
-            .saturating_add(self.splice_scratch.capacity().saturating_mul(std::mem::size_of::<Instance>()))
+        self.retained_bytes_cold()
     }
 
     #[inline]
@@ -324,25 +308,38 @@ impl PaintFastState {
 /// (`host_dot_cycles`), which requires `resolve_ca_dot_cycles` in a full `build()` to demote the
 /// covered `CALayer` back to GPU dots.
 #[inline]
+fn slice_overlaps_clips<T>(slice: &[Instance], items: &[T], clip_of: impl Fn(&T) -> [f32; 4]) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    slice.iter().any(|q| {
+        // Spatial-tagged instances use content-local coords while `dots` are in window space.
+        if q.spatial_id() != 0 { return true; }
+        let Some((x0, y0, x1, y1)) = q.damage_quad_bounds() else { return false; };
+        let b = intersect([x0, y0, x1, y1], q.clip);
+        b[2] > b[0]
+            && b[3] > b[1]
+            && items.iter().any(|it| {
+                let c = clip_of(it);
+                b[2] > c[0] && b[0] < c[0] + c[2] && b[3] > c[1] && b[1] < c[1] + c[3]
+            })
+    })
+}
+
+#[inline]
 #[doc(hidden)] pub fn slice_overlaps_host_dot_cycles(
     slice: &[Instance],
     dots: &[HostDotCycleDraw],
 ) -> bool {
-    if dots.is_empty() {
-        return false;
-    }
-    slice.iter().any(|q| {
-        let Some((x0, y0, x1, y1)) = q.damage_quad_bounds() else {
-            return false;
-        };
-        let b = intersect([x0, y0, x1, y1], q.clip);
-        b[2] > b[0]
-            && b[3] > b[1]
-            && dots.iter().any(|dc| {
-                let v = [dc.clip[0], dc.clip[1], dc.clip[0] + dc.clip[2], dc.clip[1] + dc.clip[3]];
-                b[2] > v[0] && b[0] < v[2] && b[3] > v[1] && b[1] < v[3]
-            })
-    })
+    slice_overlaps_clips(slice, dots, |dc| dc.clip)
+}
+
+#[inline]
+#[doc(hidden)] pub fn slice_overlaps_host_carets(
+    slice: &[Instance],
+    carets: &[crate::runtime::paint::state::HostCaretDraw],
+) -> bool {
+    slice_overlaps_clips(slice, carets, |c| c.clip)
 }
 
 /// Emits GPU instances for a resolved `Shape` using the exact snapping, view-box, trim, and draw
@@ -466,7 +463,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         in_open_layer: bool,
     ) {
         let pending = self.paint.fast.get_mut().and_then(|fast| fast.pending_shape_slot.take());
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let is_versioned = n
             .vis
             .cold
@@ -476,85 +473,27 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         if !is_versioned {
             return;
         }
-        let node_id = n.id;
-        let node_epoch = n.epoch;
-        if self.paint.keep.or_init().in_lifted {
-            if let Some(fast) = self.paint.fast.get_mut() { fast.shape_slots.remove(&node_id); }
-            return;
-        }
-        let Some((rec_inst0, rec_inh)) = self.paint.keep.or_init().recording_header(i) else {
-            if let Some(fast) = self.paint.fast.get_mut() { fast.shape_slots.remove(&node_id); }
-            return;
-        };
-        let in_open_cycle = self.paint.keep.or_init().cycles.has_open_cycle();
-        let in_retained_capture = self.paint.is_capturing_retained();
-        let isolate_sensitive = isolate || own_faded || n.vis.layer_opacity < 1.0 || n.looping.is_some();
-        let slot = match pending.filter(|p| p.node_idx == i && p.node_id == node_id) {
-            Some(p) if p.abs_inst[0] >= rec_inst0 && p.abs_inst[1] >= p.abs_inst[0] => VersionedShapeSlot {
-                epoch: node_epoch,
-                inh: rec_inh,
-                scale_bits: self.env.scale.to_bits(),
-                srgb: self.paint.srgb_blend,
-                painted: true,
-                rel_inst: [p.abs_inst[0] - rec_inst0, p.abs_inst[1] - rec_inst0],
-                had_overlaps: p.had_overlaps,
-                isolate_sensitive,
-                in_open_layer,
-                in_open_cycle,
-                in_retained_capture,
-                emit: p.emit,
-                post: ShapePostArgs { eff_brightness, eff_color_matrix, fade, fade_origin, clip, rounded, layer_round, mark },
-            },
-            _ => VersionedShapeSlot {
-                epoch: node_epoch,
-                inh: rec_inh,
-                scale_bits: self.env.scale.to_bits(),
-                srgb: self.paint.srgb_blend,
-                painted: false,
-                rel_inst: [0, 0],
-                had_overlaps: false,
-                isolate_sensitive,
-                in_open_layer,
-                in_open_cycle,
-                in_retained_capture,
-                emit: ShapeEmitArgs::default(),
-                post: ShapePostArgs::default(),
-            },
-        };
-        self.paint.fast.or_insert().shape_slots.insert(node_id, slot);
+        let post = ShapePostArgs { eff_brightness, eff_color_matrix, fade, fade_origin, clip, rounded, layer_round, mark };
+        cold::finish_versioned_shape_slot_cold(self, i, pending, post, (isolate, own_faded, in_open_layer));
     }
 
     /// Drops cached slots and per-window painted revisions for unmounted or non-versioned nodes at
     /// end of paint in O(N) time.
     #[inline]
     fn prune_versioned_shape_slots(&mut self) {
-        if self.paint.fast.get().is_none_or(|fast| fast.shape_slots.is_empty() && fast.painted_revs.is_empty()) { return; }
+        if self.paint.fast.get().is_none_or(|fast| {
+            fast.shape_slots.is_empty()
+                && fast.painted_revs.is_empty()
+                && fast.staged_shape_spares.is_empty()
+        }) {
+            return;
+        }
         self.prune_versioned_shape_slots_cold();
     }
     #[cold]
     #[inline(never)]
     fn prune_versioned_shape_slots_cold(&mut self) {
-        if !self.tree.has_versioned_shapes() {
-            if let Some(fast) = self.paint.fast.get_mut() {
-                fast.shape_slots.clear();
-                fast.painted_revs.clear();
-            }
-            return;
-        }
-        let nodes = &self.tree.nodes;
-        let node_index = &self.tree.node_index;
-        let is_mounted_versioned = |id: &NodeId| {
-            node_index
-                .get(id)
-                .and_then(|&i| nodes.get(i))
-                .and_then(|n| n.vis.cold.get())
-                .and_then(|vc| vc.shape_builder.as_ref())
-                .is_some_and(|sb| sb.is_versioned())
-        };
-        if let Some(fast) = self.paint.fast.get_mut() {
-            fast.shape_slots.retain(|id, _| is_mounted_versioned(id));
-            fast.painted_revs.retain(|id, _| is_mounted_versioned(id));
-        }
+        cold::prune_versioned_shape_slots(self);
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -609,15 +548,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         }
         let retained_active = self.paint.has_active_retained_layers();
         let base_len = if retained_active {
-            let Some(bridge) = self.paint.present.as_deref() else {
-                return Err("versioned shape changed");
-            };
-            if self.track_marks
-                && bridge.base_marks.as_ref().is_none_or(|m| m.len() != bridge.base_instances.len())
-            {
-                return Err("versioned shape changed");
-            }
-            bridge.base_instances.len()
+            cold::retained_base_len(&self.paint, self.track_marks).ok_or("versioned shape changed")?
         } else {
             self.instances.len()
         };
@@ -625,16 +556,16 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         self.begin_versioned_shape_frame();
         let mode = self.paint.passive_shape_mode;
         let s = self.env.scale;
-        let scale_bits = s.to_bits();
-        let srgb = self.paint.srgb_blend;
-        let inst_len = self.instances.len();
-        let mut scratch = self.paint.fast.get_mut().map_or_else(Vec::new, |fast| std::mem::take(&mut fast.splice_scratch));
-        scratch.clear();
+        let ctx = cold::PlanCtx {
+            mode, s, scale_bits: s.to_bits(), srgb: self.paint.srgb_blend,
+            retained_active, base_len, inst_len: self.instances.len(),
+        };
+        let mut bufs = cold::take_plan_buffers(&mut self.paint);
         let mut patches = Vec::with_capacity(self.tree.versioned_shape_nodes.len());
         let mut ok = true;
 
         for &i in &self.tree.versioned_shape_nodes {
-            let Some(n) = self.tree.nodes.get(i) else { ok = false; break };
+            let Some(n) = self.tree.get_node(i) else { ok = false; break };
             let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else {
                 ok = false; break;
             };
@@ -645,128 +576,29 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             if self.shape_painted_rev(n.id, n.epoch) == Some(snapped_rev) {
                 continue;
             }
-            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.or_init().leaf_splice_info(i) else {
+            let Some(patch) = cold::plan_dirty_shape_node(self, i, n, sb, &ctx, &mut bufs) else {
                 ok = false; break;
             };
-            let Some(&slot) = self.paint.fast.get().and_then(|fast| fast.shape_slots.get(&n.id)) else { ok = false; break };
-            let Some(inh) = self.paint.inh_scratch.get(i).copied() else { ok = false; break };
-            let in_cached_subtree = self.tree.has_cache
-                && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(true);
-            // `slot.in_open_layer` is safe for zero-shift overwrites: turned, blurred, cached,
-            // retained, open-cycle, and self-isolated layers are rejected in this condition,
-            // folded ancestor layers clear `rec_keep` via `unmark_after`, `slot.emit`/`slot.post`
-            // replay exact post-layer clip/fade/rounded/`layer_round`, and `arm_loop_inline` /
-            // `prepare_ui` re-render plain touched layer scopes (or fall back to `Damage::plan`
-            // for shader/mask/motion-blur/scroll-fade-blur scopes).
-            if rec_id != n.id || rec_end as usize != i + 1 || !slot.painted || !rec_keep
-                || slot.epoch != n.epoch || slot.inh != rec_inh || slot.scale_bits != scale_bits
-                || slot.srgb != srgb || slot.in_open_cycle
-                || slot.in_retained_capture || slot.isolate_sensitive
-                || slot.emit.direct_turn.is_some() || !slot.emit.cover_is_none
-                || self.paint.inh_mod_of(&inh).turn != 0 || inh.in_cache() || inh.skip_paint() || inh.anchor_hidden()
-                || self.paint.inh_cold_of(&inh).blur != 0.0 || in_cached_subtree
-                || !self.scene.presented(n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
-                || self.scene.get(n.id, P_TRIM) != slot.emit.trim
-            {
-                ok = false; break;
-            }
-            let (Some(base_start), Some(base_end)) = (
-                rec_inst[0].checked_add(slot.rel_inst[0]).map(|v| v as usize),
-                rec_inst[0].checked_add(slot.rel_inst[1]).map(|v| v as usize),
-            ) else {
-                ok = false; break;
-            };
-            if base_start > base_end || base_end > rec_inst[1] as usize || rec_inst[1] as usize > base_len {
-                ok = false; break;
-            }
-            let old_len = base_end - base_start;
-            let (abs_start, abs_end) = if retained_active {
-                let Some(bridge) = self.paint.present.as_deref() else { ok = false; break };
-                if old_len == 0 {
-                    (0, 0)
-                } else {
-                    if !bridge.shifts.range_is_contiguous(base_start, base_end) { ok = false; break; }
-                    let cs = bridge.shifts.offset_for(base_start as u32) as usize;
-                    let ce = cs.saturating_add(old_len);
-                    if ce > inst_len { ok = false; break; }
-                    (cs, ce)
-                }
-            } else {
-                (base_start, base_end)
-            };
-            if self.paint.keep.or_init().cycles.shape_conflicts_with_step_slots(i, abs_start, abs_end) {
-                ok = false; break;
-            }
-            let base_insts = if retained_active {
-                self.paint.present.as_deref().map_or(self.instances.as_slice(), |b| b.base_instances.as_slice())
-            } else {
-                self.instances.as_slice()
-            };
-            // Reject a lone primitive directly wrapped by `KIND_LAYER..KIND_LAYER_END` because
-            // `apply_rounded_clip_to_instance` (`residual_clip_radii`) can flip `inst.fade[3]`
-            // between zero and non-zero, changing `end_layer`'s `primitives == 1` fold decision.
-            // Multi-primitive (`old_len >= 2`) layers never fold on `delta == 0`.
-            let wrapped_single_in_layer = old_len == 1
-                && base_start > 0
-                && base_insts.get(base_start - 1).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER)
-                && base_insts.get(base_end).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END);
-            if wrapped_single_in_layer {
-                ok = false; break;
-            }
-            let (spliced_rev, new_shape) = sb.resolve_staged(slot.emit.shape_size, s, mode);
-            if new_shape.as_deref().is_some_and(shape_uses_outlines) {
-                ok = false; break;
-            }
-            let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
-            let scratch_start = scratch.len();
-            let shape_flags = new_shape
-                .as_deref()
-                .map_or_else(Default::default, |shape| emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None));
-            let scratch_end = scratch.len();
-            let has_outline_glyph = scratch[scratch_start..scratch_end]
-                .iter()
-                .any(|q| q.params[1] == crate::render::KIND_GLYPH && q.radii[3] > 0.0);
-            if has_outline_glyph || scratch_end - scratch_start != old_len {
-                ok = false; break;
-            }
-            apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
-            if slice_overlaps_host_dot_cycles(
-                &scratch[scratch_start..scratch_end],
-                self.paint.host_dot_cycles(),
-            ) {
-                ok = false; break;
-            }
-            patches.push(LoopShapePatch {
-                node_idx: i, node_id: n.id, node_epoch: n.epoch, rev: spliced_rev,
-                shape_size: slot.emit.shape_size, staged_shape: new_shape, new_overlaps,
-                shape_flags, abs_start, abs_end, scratch_start, scratch_end, mark: slot.post.mark,
-            });
+            patches.push(patch);
         }
 
         self.clear_versioned_shape_frame_revs();
         if !ok {
-            scratch.clear();
-            if scratch.capacity() > 0 { self.paint.fast.or_insert().splice_scratch = scratch; }
-            return Err("versioned shape changed");
+            return Err(cold::abort_loop_shape_plan(&mut self.paint, patches, bufs));
         }
-        Ok(LoopShapePlan { patches, scratch })
+        if bufs.spares.capacity() > 0 { self.paint.fast.or_insert().staged_shape_spares = bufs.spares; }
+        Ok(LoopShapePlan { patches, scratch: bufs.scratch })
     }
 
     /// Writes planned same-length shape splices into `predicted` for `RUNE_LOOP_CHECK=1` and
-    /// restores the reusable scratch buffer without mutating runtime state or builder caches.
+    /// restores the reusable scratch buffer and staged shape spares without mutating runtime state
+    /// or builder caches.
     fn predict_loop_shape_splices_impl(
         &mut self,
-        mut plan: LoopShapePlan,
+        plan: LoopShapePlan,
         predicted: &mut [Instance],
     ) {
-        for p in &plan.patches {
-            let new_slice = &plan.scratch[p.scratch_start..p.scratch_end];
-            if !new_slice.is_empty() {
-                predicted[p.abs_start..p.abs_end].copy_from_slice(new_slice);
-            }
-        }
-        plan.scratch.clear();
-        if plan.scratch.capacity() > 0 { self.paint.fast.or_insert().splice_scratch = plan.scratch; }
+        cold::predict_loop_shape_splices(self, plan, predicted);
     }
 
     /// Commits planned same-length shape splices into `self.instances` inside `loop_step`,
@@ -796,11 +628,17 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             }
             self.paint.fast.or_insert().record_painted_rev(p.node_id, p.node_epoch, p.rev);
             self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
-            if let Some(sb) = self.tree.nodes.get(p.node_idx)
+            let staged = p.staged_shape.take();
+            let evicted = if let Some(sb) = self.tree.get_node(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
             {
-                sb.commit_staged(p.shape_size, s, p.rev, p.staged_shape.take());
+                sb.commit_staged_returning(p.shape_size, s, p.rev, staged)
+            } else {
+                staged
+            };
+            if let Some(rc) = evicted.and_then(cold::take_recyclable_shape_spare) {
+                self.paint.fast.or_insert().staged_shape_spares.insert(p.node_id, rc);
             }
         }
         if !plan.patches.is_empty() {
@@ -854,4 +692,15 @@ struct LoopShapePatch {
 #[doc(hidden)] pub struct LoopShapePlan {
     patches: Vec<LoopShapePatch>,
     scratch: Vec<Instance>,
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+impl LoopShapePlan {
+    /// Invokes `f` for each validated in-place splice instance range planned for this step.
+    #[inline]
+    #[doc(hidden)] pub fn for_each_range(&self, mut f: impl FnMut(std::ops::Range<usize>)) {
+        for p in &self.patches {
+            f(p.abs_start..p.abs_end);
+        }
+    }
 }

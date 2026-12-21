@@ -3,10 +3,12 @@
 use super::*;
 use crate::el::layout::el_cold_setters;
 
+mod adaptive_glyph;
 mod types;
 
+pub use adaptive_glyph::AdaptiveGlyph;
 #[doc(hidden)] pub use types::InputModelFlags;
-pub use types::{Autocapitalize, Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine};
+pub use types::{Autocapitalize, Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine, WritingTools};
 
 /// Which Option key acts as Alt on macOS and iOS (with a hardware keyboard) while an
 /// [`El::ime_cursor`](crate::El::ime_cursor) caret holds the input method
@@ -91,6 +93,11 @@ pub enum ImePurpose {
 ///     .return_inserts_newline(true)
 ///     .on_edit(|s: &mut App| &mut s.body);
 /// ```
+///
+/// In rich multi-line fields, unmodified `Tab` indents list items and inserts `\t` inside code
+/// blocks by default, and `Shift+Tab` outdents nested list items (releasing at depth `0` and
+/// outside lists). Call [`.indent_with_tab(false)`](El::indent_with_tab) when `Tab` and
+/// `Shift+Tab` should always move focus (WCAG 2.1.2).
 pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     crate::el::used::mark_edit();
     let model_flags = InputModelFlags::of(edit);
@@ -229,6 +236,19 @@ impl El {
             i.edit.set_return_inserts_newline(on);
             i.return_inserts_newline_override = Some(on);
         };
+        /// Whether unmodified `Tab` indents rich list items (`Block::Bullet` / `Block::Numbered`)
+        /// and inserts `\t` inside `Block::Code`, and `Shift+Tab` outdents nested list items,
+        /// instead of moving focus. On by default (`true`); in plain paragraphs, plain-text fields,
+        /// and single-line fields `Tab` and `Shift+Tab` always move focus, `Shift+Tab` also exits
+        /// backward from `Block::Code` and depth-`0` list items, and `Escape` blurs the field when
+        /// no composition, extra caret, popover, or modal claims it.
+        ///
+        /// Set to `false` so `Tab` and `Shift+Tab` always fall through to focus navigation
+        /// (matching `CodeEditor::indent_with_tab(false)` and avoiding keyboard traps under WCAG
+        /// 2.1.2). Callers can still indent programmatically via [`TextEdit::indent_list`] and
+        /// [`TextEdit::outdent_list`], or intercept `Tab` earlier via [`El::on_key_preview`] or
+        /// [`El::on_input_key`].
+        [input(i)] indent_with_tab(on: bool) => i.indent_with_tab = on;
         /// Scroll enclosing scroll viewports to bring this text field's caret into view when it gains
         /// focus (via Tab, F6, [`Tx::focus`](crate::Tx::focus), `TextEdit::focused`, modal focus, a
         /// click on a clipped line, or assistive technology), matching Chrome's focus scroll for
@@ -432,6 +452,26 @@ impl El {
         ///     .autocorrect(false);
         /// ```
         [input(i)] autocorrect(on: bool) => i.autocorrect = Some(on);
+        /// Configure system Writing Tools (proofread, rewrite, summarize) for this [`text_input`].
+        ///
+        /// Defaults to [`WritingTools::Default`]. Automatically clamped to [`WritingTools::None`]
+        /// on [`El::secure`] fields (including fields inside a secure subtree) and on non-prose
+        /// [`InputMode`] values (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`). Ignored
+        /// on platforms without system Writing Tools.
+        ///
+        /// ```
+        /// # use rune::{TextEdit, TextStyle, WritingTools, text_input};
+        /// # let edit = TextEdit::default();
+        /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
+        ///     .writing_tools(WritingTools::None);
+        /// ```
+        [input(i)] writing_tools(mode: WritingTools) => {
+            i.writing_tools = if i.secure || i.edit.is_secure() {
+                WritingTools::None
+            } else {
+                mode
+            };
+        };
         /// Configure automatic text substitutions (Smart Quotes, Smart Dashes, and system Text
         /// Replacement) for this [`text_input`]. Off by default ([`TextSubstitutions::NONE`]);
         /// automatically suppressed on [`El::secure`] password fields and non-prose
@@ -522,6 +562,8 @@ impl El {
             input.edit.set_secure(true);
             input.edit.set_substitutions(crate::edit::TextSubstitutions::NONE);
             input.substitutions_override = Some(crate::edit::TextSubstitutions::NONE);
+            input.writing_tools = WritingTools::None;
+            input.adaptive_glyph = None;
             input.concealed_override = None;
             input.replacements_override = None;
             let single = input.single_line;
@@ -543,6 +585,7 @@ impl El {
             self.sync_input_pills();
             self.sync_input_rich();
         } else if let Some(text) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(text);
             text.redacted = true;
             text.content.materialize_owned();
             if text.selectable {
@@ -660,7 +703,7 @@ impl El {
             crate::text::edit::hints::evict_model_edit_hints(model_id);
             Box::new(InputSpec::new(edit, model_flags))
         } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
-            pooled.edit = edit;
+            *pooled.edit = edit;
             pooled.model_flags = model_flags; pooled.selectable = false;
             pooled
         } else {
@@ -674,6 +717,27 @@ impl El {
 }
 
 impl InputSpec {
+    fn acquire_snapshot_inner(edit: &TextEdit, certify: bool) -> Box<Self> {
+        crate::el::used::mark_edit();
+        let model_flags = InputModelFlags::of(edit);
+        let mut spec = if edit.is_secure() {
+            let model_id = edit.model_id();
+            Self::evict_model_from_pool(model_id);
+            crate::text::edit::hints::evict_model_edit_hints(model_id);
+            Box::new(Self::new(edit.view_snapshot(), model_flags))
+        } else if let Some(mut pooled) = Self::take_pooled(edit.model_id()) {
+            if certify { edit.refresh_view_snapshot_certified_into(&mut pooled.edit); }
+            else { edit.refresh_view_snapshot_into(&mut pooled.edit); }
+            pooled.model_flags = model_flags; pooled.selectable = false;
+            pooled
+        } else {
+            let snap = if certify { edit.view_snapshot_certified() } else { edit.view_snapshot() };
+            Box::new(Self::new(snap, model_flags))
+        };
+        spec.edit.sync_invariants();
+        spec
+    }
+
     /// Acquires a pooled [`InputSpec`] view snapshot for `edit` (non-secure) or allocates a fresh
     /// unpooled snapshot (secure or pool miss), capturing [`InputModelFlags`] before any view
     /// mutation and matching [`text_input`]'s exact pool and eviction invariants.
@@ -683,22 +747,17 @@ impl InputSpec {
     /// `(ptr, capacity, len)` and revision and feed a stale hash into paragraph layout.
     #[doc(hidden)]
     pub fn acquire_snapshot(edit: &TextEdit) -> Box<Self> {
-        crate::el::used::mark_edit();
-        let model_flags = InputModelFlags::of(edit);
-        let mut spec = if edit.is_secure() {
-            let model_id = edit.model_id();
-            Self::evict_model_from_pool(model_id);
-            crate::text::edit::hints::evict_model_edit_hints(model_id);
-            Box::new(Self::new(edit.view_snapshot(), model_flags))
-        } else if let Some(mut pooled) = Self::take_pooled(edit.model_id()) {
-            edit.refresh_view_snapshot_into(&mut pooled.edit);
-            pooled.model_flags = model_flags; pooled.selectable = false;
-            pooled
-        } else {
-            Box::new(Self::new(edit.view_snapshot(), model_flags))
-        };
-        spec.edit.sync_invariants();
-        spec
+        Self::acquire_snapshot_inner(edit, false)
+    }
+
+    /// Like [`Self::acquire_snapshot`], and certifies non-empty plain direct-display snapshots
+    /// during the copy (or a fused read-only equality check on unchanged parked text).
+    ///
+    /// Callers must keep the returned [`InputSpec`] encapsulated and never mutate `edit.text`
+    /// directly before [`Self::into_text_input`]; pool reset and refresh always re-hash live bytes.
+    #[doc(hidden)]
+    pub fn acquire_snapshot_certified(edit: &TextEdit) -> Box<Self> {
+        Self::acquire_snapshot_inner(edit, true)
     }
 
     /// Wraps this [`InputSpec`] snapshot into a textbox [`El`], matching [`text_input`]'s
@@ -727,4 +786,63 @@ impl InputSpec {
     }
 }
 
+mod clone;
 mod pool;
+
+#[cfg(test)]
+#[cfg(feature = "text-edit")]
+mod acquire_certified_tests {
+    use super::{InputSpec, TextEdit};
+
+    #[test]
+    fn acquire_snapshot_certified_certifies_and_reuses_parked_non_secure_only() {
+        std::thread::spawn(|| {
+            InputSpec::clear_pool();
+            let mut model = TextEdit::new("alpha beta gamma\nsecond line");
+            let h0 = TextEdit::hash_bytes(model.text.as_bytes());
+
+            let fresh = InputSpec::acquire_snapshot_certified(&model);
+            assert_eq!(fresh.edit.certified_text_hash(), Some(h0));
+            let (ptr, cap) = (fresh.edit.text.as_ptr(), fresh.edit.text.capacity());
+            InputSpec::recycle_box(model.model_id(), fresh);
+            assert_eq!(InputSpec::pool_len(), 1);
+
+            let reused = InputSpec::acquire_snapshot_certified(&model);
+            assert_eq!((reused.edit.text.as_ptr(), reused.edit.text.capacity()), (ptr, cap));
+            assert_eq!(reused.edit.certified_text_hash(), Some(h0));
+            InputSpec::recycle_box(model.model_id(), reused);
+
+            let uncert = InputSpec::acquire_snapshot(&model);
+            assert_eq!(uncert.edit.text.as_ptr(), ptr);
+            assert_eq!(uncert.edit.certified_text_hash(), None);
+            InputSpec::recycle_box(model.model_id(), uncert);
+
+            model.text.replace_range(0..1, "Z");
+            let h1 = TextEdit::hash_bytes(model.text.as_bytes());
+            assert_ne!(h1, h0);
+            let mut updated = InputSpec::acquire_snapshot_certified(&model);
+            assert_eq!(updated.edit.text.as_ptr(), ptr);
+            assert_eq!(updated.edit.certified_text_hash(), Some(h1));
+            updated.edit.text.replace_range(0..1, "Q");
+            InputSpec::recycle_box(model.model_id(), updated);
+
+            // In-place mutation before recycling must never survive as a stale certified hash.
+            model.text.replace_range(0..1, "Q");
+            let h2 = TextEdit::hash_bytes(model.text.as_bytes());
+            assert_ne!(h2, h1);
+            let refreshed = InputSpec::acquire_snapshot_certified(&model);
+            assert_eq!(refreshed.edit.text.as_ptr(), ptr);
+            assert_eq!(refreshed.edit.certified_text_hash(), Some(h2));
+            InputSpec::recycle_box(model.model_id(), refreshed);
+
+            model.set_secure(true);
+            let sec = InputSpec::acquire_snapshot_certified(&model);
+            assert!(sec.edit.is_secure());
+            assert_eq!(sec.edit.certified_text_hash(), None);
+            assert_eq!(InputSpec::pool_len(), 0);
+            InputSpec::clear_pool();
+        })
+        .join()
+        .unwrap();
+    }
+}

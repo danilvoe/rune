@@ -145,6 +145,26 @@ impl Host {
                 l.apply_cursor_core(self.app.rt(), false);
             }
         }
+        #[cfg(target_os = "macos")]
+        if focused && !self.life.finished() {
+            let recovered = self.recover_stale_macos_system_cover();
+            let launcher = self.launcher();
+            let life = self.life;
+            if let Some(w) = self.win.as_mut()
+                && super::geometry::should_arm_macos_focus_cover_probe(
+                    recovered,
+                    launcher,
+                    life,
+                    w.backoff.deadline().is_some(),
+                )
+            {
+                let _ = w.backoff.step(crate::window::surface::BackoffEvent::At(
+                    crate::time::now() + crate::window::surface::pacing::OCCLUDED_RETRY,
+                ));
+            }
+        } else if !focused && !self.life.finished() && self.is_minimized_now() {
+            self.shrink_macos_unseen_drawable();
+        }
         if self.release_gpu_minimized.is_some() && !self.life.finished() && self.win.is_some() {
             if focused && !self.is_minimized_now() {
                 self.note_window_restored();
@@ -190,6 +210,8 @@ impl Host {
             && let Some(dark) = crate::platform::preferences::reread_dark()
         {
             rt.set_system_dark(dark);
+            #[cfg(target_os = "macos")]
+            rt.set_system_accent(crate::platform::accent::current_for_scheme(self.color_scheme, dark));
         }
         self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());
         sync_chrome_core(rt, l, chrome, titlebar);

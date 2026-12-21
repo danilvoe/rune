@@ -8,6 +8,7 @@ use rune_motion::{NodeId, Vec2, snap::grid};
 
 #[doc(hidden)] pub mod auto_pose;
 
+use super::{stick_bottom_blocks_pose_at, stick_bottom_eval_y};
 use crate::el::virtual_list::VirtualList;
 
 use crate::present::{
@@ -160,9 +161,9 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
     }
 
     /// Like [`Self::structural_virtual_list_for_viewport`], evaluating `stick_bottom` distance and
-    /// offset bounds against `target_offset_y` when provided (for pre-arming on Notch 1 UP from
-    /// `stick_bottom` before the first frame steps `st.offset` off `st.max`) while keeping live
-    /// `st.offset` validation for actual `PoseOnly` admission.
+    /// offset bounds against `target_offset_y` when provided — or [`stick_bottom_eval_y`] when
+    /// `sc.stick_bottom` is set (so Notch 1 UP's `WheelEase` target is evaluated before `st.offset`
+    /// clears `st.max - AT_BOTTOM`, failing closed on `ends_at_end()` and non-finite targets).
     fn structural_virtual_list_for_viewport_at(
         &self,
         viewport_idx: usize,
@@ -178,7 +179,15 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         let Some(sc) = scroll_node.scroll else { return Err(()) };
         if scroll_node.scroll_axes != crate::el::ScrollAxes::Y || scroll_node.scroll_snap.is_some() { return Err(()); }
         let Some(st) = self.scroll.scrolls.get(&viewport_id) else { return Err(()) };
-        let eval_y = target_offset_y.map_or(st.offset, f64::from);
+        let explicit_y = target_offset_y.map(f64::from);
+        let eval_y = match explicit_y {
+            Some(y) => y,
+            None if sc.stick_bottom => {
+                let Some(y) = stick_bottom_eval_y(st) else { return Err(()) };
+                y
+            }
+            None => st.offset,
+        };
         let live_held = if st.pinned() || st.laid().is_some() {
             st.held
         } else if let Some(p) = self.scene.presented(viewport_id) {
@@ -188,9 +197,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             st.held
         };
         if st.pinned()
-            || (sc.stick_bottom
-                && (st.slack.moving()
-                    || eval_y >= st.max - crate::runtime::scroll::bottom::AT_BOTTOM))
+            || (sc.stick_bottom && stick_bottom_blocks_pose_at(st, explicit_y))
             || live_held
             || st.slack.height() != 0.0
             || st.laid().is_some()
@@ -258,9 +265,8 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             || v.passed()
             || v.layout_origin != 0.0
             || f64::from(v.pad_start()) + v.before_f64 >= 16_777_216.0
-            // Unpinned `virtual_sticky_headers` stay Phase-A bounded via `ScrollThresholdBounds`;
-            // actively out-of-window `pinned_headers` always fail closed.
-            || !v.pinned_headers.is_empty()
+            // Out-of-window `pinned_headers` are admitted when bounded and mounted as Clamped|Pushed.
+            || !self.virtual_pinned_headers_pose_ok(viewport_idx, list_idx, lp, st, v, eval_y, explicit_y.is_some() || (eval_y - st.offset).abs() > 1e-6)
             || v.focused_row.is_some()
             || !v.selection.pins.rows().is_empty()
             || !v.selection.pins.texts().is_empty()
@@ -276,12 +282,17 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         {
             return Err(());
         }
-        if !self.commit.virtual_inputs.is_empty()
+        if (!self.commit.virtual_inputs.is_empty()
             && self
                 .commit
                 .virtual_inputs
                 .keys()
-                .any(|k| k == lp || k.strip_prefix(lp).is_some_and(|r| r.starts_with('/')))
+                .any(|k| k == lp || k.strip_prefix(lp).is_some_and(|r| r.starts_with('/'))))
+            || self
+                .commit
+                .virtual_focus
+                .as_deref()
+                .is_some_and(|vf| vf.path == lp || vf.path.strip_prefix(lp).is_some_and(|r| r.starts_with('/')))
         {
             return Err(());
         }
@@ -326,7 +337,6 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         if (self.commit.virtual_fill.is_active()
             && ((!v.indexed && self.virtual_window_changed())
                 || (!v.has_deferred_overscan_fill() && self.wants_window(list_path, v))))
-            || v.has_unhydrated_prefix()
             || v.has_stale_extents()
             || v.is_restored_pending()
             || self.has_unsettled_entering_rows(list_path, v)
@@ -362,6 +372,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         }
         if crate::runtime::virtual_list::enclosing_growth::has_unsettled_enclosing_growth_for_cert(
             &self.tree.nodes,
+            self.geom(),
             list_idx,
             viewport_idx,
             &self.motion,
@@ -373,7 +384,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             .get()
             .is_some_and(|h| h.on_visible_rows.is_some())
         {
-            let lp = list_node.path.as_str();
+            let lp = &list_node.path;
             if v.reported_visible.is_none()
                 || self
                     .frame
@@ -424,8 +435,14 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             block_cert!();
         }
 
-        let (rows, cur, pad, vp, max_list_offset) =
-            (v.row_count(), v.mounted_row_range(), v.pad_start_f64(), f64::from(v.viewport), v.camera_max_offset());
+        let (rows, logical_rows, cur, pad, vp, max_list_offset) = (
+            v.row_count(),
+            v.logical_row_count(),
+            v.mounted_row_range(),
+            v.pad_start_f64(),
+            f64::from(v.viewport),
+            v.camera_max_offset(),
+        );
         let has_vis_obs = self.tree.nodes[list_idx].handlers.get().is_some_and(|h| h.on_visible_rows.is_some());
         // `observed_visible_*` compares row indices against `0..total_rows`, whereas `virtual_grid`
         // reports item ranges (`0..keys.len()`); fail closed only when a grid attaches `on_visible_rows`.
@@ -451,7 +468,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
                     let lim = pad + v.prefix(e - 1) + VISIBLE_BOUND_GUARD_PT;
                     if min_cl + vp > lim { lim } else { block_cert!() }
                 } else { f64::NEG_INFINITY };
-                let bot_max_incl = if e < rows { (pad + v.prefix(e) - VISIBLE_BOUND_GUARD_PT).max(max_cl + vp) } else { f64::INFINITY };
+                let bot_max_incl = if e < logical_rows { (pad + v.prefix(e) - VISIBLE_BOUND_GUARD_PT).max(max_cl + vp) } else { f64::INFINITY };
                 (s, e, off_min, off_max_excl, bot_min_excl, bot_max_incl)
             } else {
                 (0, 0, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY)
@@ -462,9 +479,8 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         }
         let tb = painted_coverage.threshold_bounds;
 
-        let mounted_row_bounds: std::sync::Arc<[(f64, f64)]> = (cur.start..cur.end)
-            .map(|r| (pad + v.prefix(r), pad + v.row_end(r + 1)))
-            .collect();
+        let Some((pinned_headers, pinned_headers_len)) = super::stationary::pack_pinned_headers(v.pinned_headers.as_slice()) else { block_cert!() };
+        let mounted_row_bounds: std::sync::Arc<[(f64, f64)]> = (cur.start..cur.end).map(|r| (pad + v.prefix(r), pad + v.row_end(r + 1))).collect();
         let win_vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
         let subtree_digest = self.scrollport_scoped_digest(cap.node_index, list_idx);
         let cert = VirtualWindowCertificate {
@@ -475,7 +491,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             keys_gen: v.keys_gen(),
             layout_gen: v.layout_gen(),
             extents_gen: v.extents_gen(),
-            total_rows: rows,
+            total_rows: logical_rows,
             mounted_start: cur.start,
             mounted_end: cur.end,
             content_origin: cap.base_bounds.origin(),
@@ -502,6 +518,8 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             offset_min_inclusive: tb.min_inclusive,
             offset_max_inclusive: tb.max_inclusive,
             mounted_row_bounds,
+            pinned_headers_len,
+            pinned_headers,
         };
 
         let vp_size = cap.base_bounds.size();
@@ -555,8 +573,9 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         let vp_node = &self.tree.nodes[vi];
         let list_node = &self.tree.nodes[list_idx];
         let live_digest = self.scrollport_scoped_digest(vi, list_idx);
-        let target_w = (vp_node.target[2] - vp_node.target[0]).max(0.0);
-        let target_h = (vp_node.target[3] - vp_node.target[1]).max(0.0);
+        let vpt = self.node_target(vi);
+        let target_w = (vpt[2] - vpt[0]).max(0.0);
+        let target_h = (vpt[3] - vpt[1]).max(0.0);
         let drawn_ok = self.paint.drawn.get(vi).is_some_and(|d| {
             (d[0] - armed.base_bounds.x).abs() <= 0.5
                 && (d[1] - armed.base_bounds.y).abs() <= 0.5
@@ -584,8 +603,9 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         if v.keys_gen() != cert.keys_gen
             || v.layout_gen() != cert.layout_gen
             || v.extents_gen() != cert.extents_gen
-            || v.row_count() != cert.total_rows
+            || v.logical_row_count() != cert.total_rows
             || v.mounted_row_range() != (cert.mounted_start..cert.mounted_end)
+            || v.pinned_headers.as_slice() != cert.pinned_headers()
             || v.top.to_bits() != cert.list_top_pt.to_bits()
             || f64::from(v.viewport).to_bits() != cert.list_viewport_pt.to_bits()
             || v.pad_start_f64().to_bits() != cert.list_pad_top_pt.to_bits()
@@ -693,10 +713,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         let Some(armed_v) = self.commit.virtuals.get(armed_path) else {
             return false;
         };
-        if !armed_v.indexed
-            || !armed_v.has_deferred_overscan_fill()
-            || armed_v.has_unhydrated_prefix()
-        {
+        if !armed_v.indexed || !armed_v.has_deferred_overscan_fill() {
             return false;
         }
         self.commit.virtuals.iter().all(|(path, v)| {
@@ -740,7 +757,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             && self.non_frame_poll_wake_deadline().is_none_or(|due| due > now)
             && self.motion.loop_wake().is_none_or(|w| w.0 > now)
             && !self.edit.caret_blink.is_pulsing()
-            && self.edit.caret_blink.due().is_none_or(|(_, due)| due > now)
+            && (self.paint.caret_offloaded() || self.edit.caret_blink.due().is_none_or(|(_, due)| due > now))
     }
 }
 

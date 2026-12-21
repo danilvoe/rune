@@ -48,7 +48,7 @@ impl PaintContentIconCoreExt for RuntimeCore {
         } = *b;
         let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
         let (w_exact, h_exact) = ((r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0));
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let color = text_tint(n, text_color, group, press_to, pressed);
         let has_rot_loop = matches!(
             n.looping.as_ref().map(|l| l.kind),
@@ -131,7 +131,11 @@ impl PaintContentIconCoreExt for RuntimeCore {
                 })
             });
         let kind = self.text.icon_kind_source(ic);
-        if kind == crate::text::IconKind::AnimatedMono && (!self.reduced_motion || !icon_playback.is_auto()) && drawn > 1e-4 {
+        if cfg!(any(feature = "animated-icons", test, feature = "test-helpers"))
+            && kind == crate::text::IconKind::AnimatedMono
+            && (!self.reduced_motion || !icon_playback.is_auto())
+            && drawn > 1e-4
+        {
             let (canvas, scale_side, at, draw_side) = if resting && exact > 1e-4 {
                 let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
                 let at = [icon_on_grid(r_exact[0], w_exact, exact, rigid[0], rigid_shift[0]), icon_on_grid(r_exact[1], h_exact, exact, rigid[1], rigid_shift[1])];
@@ -283,7 +287,8 @@ impl IconPaint<'_> {
         scope_id: u64,
     ) {
         let source = crate::text::IconSource::Static(icon);
-        if (!self.reduced_motion || !playback.is_auto())
+        if cfg!(any(feature = "animated-icons", test, feature = "test-helpers"))
+            && (!self.reduced_motion || !playback.is_auto())
             && self.text.icon_kind(icon) == crate::text::IconKind::AnimatedMono
             && self.animated(&source, (px, px as f32), at, drawn, (0.0, crate::text::Facing::Upright), 1.0, rate, playback, scope_id, fg)
         {
