@@ -24,13 +24,17 @@
   ветки: `98b49f21` (wl_shell), `61754083` (F2/F3), `62276728` (AURORA_PLAN),
   `032693b8` (замечания ревью), `ce0e208a`, `be25c1fe`, `fffcd2ed`,
   `884a8069`, `79bcdb16` (F4: окно/масштаб/qt_surface_extension на Авроре),
-  `baca8d1e` (F5: Maliit IME через peer-D-Bus на Авроре) и последующие
+  `baca8d1e` (F5: Maliit IME через peer-D-Bus на Авроре), `dd132fe741`
+  (F8: merge `upstream/dev` `cec2f02444`), `40ebe2d543`/`3ffeb932d9`
+  (safe area выреза камеры), `2ce10f6b44` (Maliit hide/tap) и последующие
   docs-коммиты (HEAD ветки — обновления плана/заметок).
   `origin`
   перенастроен на `https://github.com/danilvoe/rune.git`; форк использует
   `opencode/aurora/Cargo.toml` и config-патч `packaging/aurora/build.sh`
-  (актуально закреплена ревизия `dd132fe741b78304c1f6a14ef9cd975c38f4609d`
-  ветки `aurora` — F8, см. `../opencode/AURORA_FORK.md`).
+  (актуально закреплена ревизия
+  `2ce10f6b44c61ec0dfd5b4bd6a24f79ff9074afe`
+  ветки `aurora` — F8 + safe area + Maliit hide/tap, см.
+  `../opencode/AURORA_FORK.md`).
   Текущий прогресс: F1–F5 закрыты в объёме host + Emulator x86_64 (F4:
   геометрия/масштаб окна, qt_surface_extension, меню/ввод; clipboard —
   частично, см. F4; F5: Maliit IME, клавиатура/ввод/Backspace/скрытие по
@@ -498,9 +502,27 @@
         на TrustPhone T1 (5.2.2, aarch64) Maliit проверен 2026-12-20 (показ/
         скрытие по фокусу, ввод, Backspace, поток `rune-maliit-ime`, см.
         `../opencode/docs/aurora-desktop.md` §5h); preedit/замена диапазонов
-        Maliit и `imInitiatedHide`/`activationLostEvent` на устройстве
-        отдельно не воспроизводились; prompt-текст композера opencode
-        исправлен в UI (Emulator x86_64 и T1).
+        Maliit и `activationLostEvent` на устройстве отдельно не
+        воспроизводились; prompt-текст композера opencode исправлен в UI
+        (Emulator x86_64 и T1).
+      - 2026-12-21 (коммит `2ce10f6b44`, запушен; пин
+        `2ce10f6b44…`, Release 3): скрытие жестом (`imInitiatedHide`)
+        больше не отменяется рутинными `Sync` — в `machine.rs` показ при
+        `Hidden` только по `reset`/смене `purpose`, cursor-only `Sync` даёт
+        `UpdateWidget(focus_changed=false)` без `Show`; `state.rs` всегда
+        доставляет `Sync(None)` при пустой цели (деактивация `Active/Hidden`
+        при потере фокуса); на Авроре тап/клик по редактируемому полю
+        выставляет `edit.field_tap` (вкл. указатель/мышь), хост потребляет его
+        и при `PlatformIme::Disabled` + `is_enabled()` форсирует `reset`
+        (`set_ime_allowed(false→true)` → Maliit `reset`+`Show`); чистая
+        политика `aurora_tap_reopens_keyboard`; не-Аврора не затронута.
+        Проверено: `rune-window` 149 passed, `host_app_input
+        host_events::ime` 29 passed, check/clippy/file-size/folder-shape OK,
+        независимое ревью 2 раунда; RPM x86_64/aarch64 Release 3
+        собраны/подписаны/провалидированы; Emulator x86_64 и Device T1:
+        композер и «Поиск сессий» — свайп скрывает и клавиатура остаётся
+        скрытой, тап по полю возвращает её, ввод/фокус работают
+        (`../opencode/docs/aurora-desktop.md` §5o).
 - [ ] **F6. Платформы и проверки (целевая платформа — только ОС Аврора,
       `../AGENTS.md` §1; нецелевые платформы — Windows/macOS/обычный
       Linux/wasm/мобильные — вне объёма порта, их сборка/поломка не блокер):**
@@ -710,3 +732,4 @@
 | 2026-12-20 (F6) | Целевая платформа порта — только ОС Аврора (нецелевые платформы и Windows-тест вне объёма, `../AGENTS.md` §1). armv7hl: `rune-media-surface` `fd_len`/`dev_ino` приведены к `i64`/`u64` для 32-битного ARM (коммит `6a3472cc`, запушен; пин поднят на `6a3472cc…`); реальный `opencode-desktop` для armv7hl собран через `packaging/aurora/Dockerfile.armv7hl` + `Cross.toml` + `terminal/build.rs` (RPM без CLI, ELF32/GLIBC 2.35/без `libatomic`/`main`, test regular, валидатор OK); TLS через OS root store + `/etc/hosts`, pairing QR (эмулятор) и отказ самоподписанного TLS (T1) проверены. | сделано 2026-12-20 (Compiled host/armv7 + RPM, Emulator, Device T1); MVK-T2101 был недоступен по сети — остаётся Device-проверка; SSH-плагин/OpenURI каталога/создание сессии с провайдером открыты |
 | 2026-12-21 (F8) | Синхронизация форка: `upstream/dev` `cec2f02444` (+1043 коммита от `e0f37acc…`) влит в `aurora` merge-коммитом `dd132fe741`; 7 конфликтов разрешены в пользу upstream с сохранением Aurora F2–F5/F9/OpenURI/armv7hl (новая upstream-политика `Only + Automatic` перекрывает прежнюю F2-локу; `focused_ime_is_secure` + Aurora `secure_password`; Maliit на `sync_dirty_window_state_into`/`poll_once(state)`; `impl WaylandWindow` в `window/mod.rs` как в upstream). | закрыто 2026-12-21 (Compiled + Tested host: check `rune-host`/`rune-window` (wayland,wayland-dlopen/wayland-core)/`rune-wayland`/`rune-shell`/`rune-dbus`/`rune`; тесты 16/144/36/49+5/28/39+4/3/7+1i/18 passed; `file-size` errors 0; независимое ревью OK; 1 пре-существующий upstream-провал `window_core` вне diff); пин `opencode` → `dd132fe741…`; RPM/эмулятор/устройство не пересобирались |
 | 2026-12-21 (safe area) | Вырез камеры: `crates/rune-host/src/platform/aurora_safe_area.rs` (+тесты) читает dconf `/desktop/sailfish/silica/cutout_area/{height,width,x,y}` через dlopen `libdconf`/`libglib`/`libgobject` (библиотеки в `OnceLock`), печатает дамп `RUNE_AURORA_SAFE_AREA`, создаёт read-through symlink `$XDG_CONFIG_HOME/dconf/user` при переопределённом приложением `XDG_CONFIG_HOME`; `preload()` до первого кадра (`window/host/init.rs`) и `sync(rt, scale)` в `sync_chrome_with_wm_state` (`window/chrome.rs`) → `set_safe_area([top,0,0,0])`, `top=max(height+y,0)/window_scale`; обычный Linux/нецелевые платформы no-op. | появилось 2026-12-21 (Compiled + Tested host: 4 passed, `cargo check --all-features` OK, `file-size` errors 0, независимое ревью 2 раунда — major `dlclose` и minor исправлены; Emulator x86_64 + Device T1/Aurora 5.2.2.140: `height=80` → `safe_area top=80`, «≡» и меню ниже выреза, symlink dconf из песочницы; коммиты `40ebe2d543`/`3ffeb932d9` запушены, пин поднят; RPM x86_64/aarch64 собраны/подписаны/провалидированы); MVK-T2101/5.1.6/armv7hl не проверялся |
+| 2026-12-21 (Maliit hide/tap) | Скрытие жестом `imInitiatedHide` остаётся скрытым: `machine.rs` при `Hidden` показывает панель только по `reset`/смене `purpose`, cursor-only `Sync` → `UpdateWidget(focus_changed=false)` без `Show`; `state.rs` `maliit_sync_needed` всегда шлёт `Sync(None)` при пустой цели; на Авроре тап/клик по редактируемому полю ставит `edit.field_tap` (вкл. мышь), `ime_sync_step_inner` потребляет на Авроре и при `PlatformIme::Disabled`+`is_enabled()` форсирует `reset` → `set_ime_allowed(false→true)` → `reset`/`Show`; чистая `aurora_tap_reopens_keyboard`; не-Аврора не затронута. | появилось 2026-12-21 (Compiled + Tested host: `rune-window` 149 passed, `host_app_input host_events::ime` 29 passed, clippy/check/file-size/folder-shape OK; независимое ревью 2 раунда, major по `state.rs` и minor по тесту политики исправлены; Emulator x86_64 + Device T1/Aurora 5.2.2.140: композер и «Поиск сессий» — hide жестом устойчив, тап возвращает клавиатуру; коммит `2ce10f6b44` запушен, пин поднят, RPM x86_64/aarch64 Release 3 собраны/подписаны/провалидированы); MVK-T2101/5.1.6/armv7hl не проверялся |
