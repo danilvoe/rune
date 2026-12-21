@@ -26,13 +26,15 @@
   `884a8069`, `79bcdb16` (F4: окно/масштаб/qt_surface_extension на Авроре),
   `baca8d1e` (F5: Maliit IME через peer-D-Bus на Авроре), `dd132fe741`
   (F8: merge `upstream/dev` `cec2f02444`), `40ebe2d543`/`3ffeb932d9`
-  (safe area выреза камеры), `2ce10f6b44` (Maliit hide/tap) и последующие
+  (safe area выреза камеры), `2ce10f6b44` (Maliit hide/tap),
+  `f3b348d6b6` (`OpenURI` каталогов через
+  `aurora-ru.omp.filemanager:openDirectory?...`) и последующие
   docs-коммиты (HEAD ветки — обновления плана/заметок).
   `origin`
   перенастроен на `https://github.com/danilvoe/rune.git`; форк использует
   `opencode/aurora/Cargo.toml` и config-патч `packaging/aurora/build.sh`
   (актуально закреплена ревизия
-  `2ce10f6b44c61ec0dfd5b4bd6a24f79ff9074afe`
+  `f3b348d6b6f86adfacf059c28696c67e17c48f78`
   ветки `aurora` — F8 + safe area + Maliit hide/tap, см.
   `../opencode/AURORA_FORK.md`).
   Текущий прогресс: F1–F5 закрыты в объёме host + Emulator x86_64 (F4:
@@ -42,7 +44,9 @@
   закрыты `Permissions=Internet;UserDirs`, XDG-пути песочницы и встроенный
   `opencode-cli` 2.6.3 (локальный сервер, `/api/plugin` 200, данные
   сохраняются); F6: armv7hl-реальный desktop собран 2026-12-20 (остаются
-  MVK-T2101 Device, внешний сервер/SSH/OpenURI/сессия); F7 (гигиена) и
+  MVK-T2101 Device, полный armv7hl RPM заблокирован `rune-staging` после F8,
+  внешний сервер/сессия; SSH-плагин и `OpenURI` каталога закрыты в opencode
+  Release 2 и форке `f3b348d6b6` 2026-12-21); F7 (гигиена) и
   **F8 (синхронизация с `upstream/dev` `cec2f02444`, merge `dd132fe741`,
   2026-12-21; Compiled + Tested host)** закрыты;
   нецелевые платформы (Windows/macOS/обычный
@@ -248,20 +252,24 @@
   `text rendering: slug draws as WindfoilChromium: Slug draws on the GPU...`,
   в trace `frame.first.presented`/`frame.first.cpu`, notes пусты; GPU-путь и
   `rune-cpu-boot` не менялись. Ограничение: `OUTLINES` процесс-глобальный.
-- **Aurora `OpenURI` интенты (коммит `8059394c`):**
+- **Aurora `OpenURI` интенты (коммит `8059394c`; каталоги —
+  `f3b348d6b6`, 2026-12-21):**
   `rune-shell/src/aurora_intent.rs` (+ тесты) вызывает
   `ru.omp.RuntimeManager.Intents1.InvokeIntent` (`sa{sv}a{sv}`,
   `requestData["uri"]`, ответ не декодируется); `open_path/freedesktop.rs`
-  на Linux+Aurora до XDG portal открывает `file://`-URI (`Open`) или URI
-  каталога (`Reveal` — родитель для файла); `open_url.rs` вызывает интент
-  асинхронно (`portal::spawn`), обычный Linux/другие платформы не меняются.
+  на Linux+Aurora до XDG portal вызывает `OpenURI`; с `f3b348d6b6` для
+  каталогов (включая `Reveal` файла → родительский каталог) URI —
+  `aurora-ru.omp.filemanager:openDirectory?<percent-encoded absolute path>`
+  (штатный обработчик `OpenURI` файлового менеджера Авроры), открытие файла
+  остаётся `file://`; `open_url.rs` вызывает интент асинхронно
+  (`portal::spawn`), обычный Linux/другие платформы не меняются.
   В opencode `harness-log::reveal` на Linux+Авроре переведён на
   `rune::reveal_path`. На эмуляторе `Export logs`/кнопка тоста доходят до
-  RuntimeManager (`InvokeIntent "OpenURI" QMap() QJsonObject({"uri":
-  "file:///home/defaultuser/Downloads"})`), `Permission denied` от `xdg-open`
-  исчез; фактическое открытие каталога не проверено (в образе 5.2.0.180 нет
-  `ru.auroraos.intentresolver`/файлового менеджера). Источник: `aurora-docs`
-  5.2.0 `standard_intents` (2026-12-20).
+  RuntimeManager (`InvokeIntent "OpenURI"`), `Permission denied` от `xdg-open`
+  исчез; на TrustPhone T1 `Export logs` открывает `~/Downloads` в
+  `ru.omp.filemanager` (2026-12-21, §5q `../opencode/docs/aurora-desktop.md`);
+  схема не описана в `aurora-docs` (подтверждена QML/устройством).
+  Источник по интенту: `aurora-docs` 5.2.0 `standard_intents` (2026-12-20).
 - **Проверки на эмуляторе (2026-12-20, первая часть):** copy/paste в UI
   приложения через меню (Maliit видит скопированное, вставка своих данных
   работает); live-диалог no-server на 360 pt без переполнения
@@ -273,7 +281,8 @@
   вставка подтверждена, `NativeSurface` воспроизведён, `Effect` воспроизведён
   2026-12-20 в release-сборке с office-engine `0.5.1-11`.
 - **Changelog:** `changelog/unreleased/2026-12-20-aurora-cpu-only-slug-fallback.md`,
-  `2026-12-20-aurora-openuri-intents.md`.
+  `2026-12-20-aurora-openuri-intents.md`,
+  `2026-12-21-aurora-open-directory-uri.md`.
 - **Проверки на эмуляторе (продолжение, 2026-12-20; код форка/порта не
   менялся):** внешний буфер обмена подтверждён постоянным
   `wl_data_source`-probe (`text/plain;charset=utf-8` и др.,
@@ -548,9 +557,13 @@
       `0.5.1-11`, CPU/память/`wl_shm`, внешний буфер обмена и второе окно
       `wl_shell`; по внешнему серверу закрыты TLS через OS root store,
       DNS/имя хоста (`/etc/hosts`), pairing QR-плагин (эмулятор; §5j).
-      **Остаётся:** MVK-T2101/5.1.6/armv7hl Device; `OpenURI`/reveal на
-      файловом менеджере (`inode/directory`); SSH-плагин в песочнице
-      (`--private-bin` скрывает `/usr/bin/ssh`); создание сессии на внешнем
+      **Остаётся:** MVK-T2101/5.1.6/armv7hl Device (полный armv7hl RPM
+      заблокирован `rune-staging/src/owned.rs:27` после F8; `ssh` для
+      armv7hl собран/проверен); `OpenURI`/reveal каталога на T1 закрыт
+      2026-12-21 (`f3b348d6b6`, `openDirectory`; выделить файл `OpenURI` не
+      умеет); SSH-плагин в песочнице закрыт 2026-12-21 (встроенный OpenSSH
+      `ssh`, проверено до Askpass-диалогов; полный вход/туннель/bootstrap и
+      `~/.ssh` в песочнице — ограничения); создание сессии на внешнем
       сервере с провайдером; UI-мелочи. Windows-only тест — нецелевая
       платформа, вне объёма порта.
 - [x] **F7. Гигиена форка/апстрима (закрыто 2026-12-20):** при добавлении кода — changelog в
